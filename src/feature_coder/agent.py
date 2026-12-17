@@ -1,0 +1,40 @@
+"""Coder agent definition (mistralai-agents)."""
+
+from __future__ import annotations
+
+import os
+
+from mistralai import agents
+
+CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
+CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "60"))
+SANDBOX_IMAGE = os.environ.get("CODER_SANDBOX_IMAGE", "")
+
+BASE_INSTRUCTIONS = """You are the coder agent of the feature-coder chain.
+You work in a throwaway MistralSandbox with a fresh clone of the target repo.
+Implement exactly one ticket, test-driven, inside its declared scope.
+Commit on the ticket branch only. Never touch protected paths or the default branch.
+End your turn with the required JSON output (commit_sha, report, questions).
+"""
+
+FIX_MODE_INSTRUCTIONS = """
+A previous attempt failed the slice checks (cargo fmt/clippy/test or protected
+paths). Read the failure report in the prompt, fix the root cause with a failing
+test first, and commit the fix on the same branch.
+"""
+
+
+def build_coder_agent(fix_mode: bool = False, setup_script: str = "") -> agents.Agent:
+    instructions = BASE_INSTRUCTIONS + (FIX_MODE_INSTRUCTIONS if fix_mode else "")
+    sandbox = agents.MistralSandbox(network=agents.Network.all(), setup_script=setup_script)
+    if SANDBOX_IMAGE:
+        sandbox = agents.MistralSandbox(
+            image=SANDBOX_IMAGE, network=agents.Network.all(), setup_script=setup_script
+        )
+    return agents.Agent(
+        model=CODER_MODEL,
+        name="feature-coder-ticket",
+        instructions=instructions,
+        max_iterations=CODER_MAX_TURNS,
+        environment=sandbox,
+    )

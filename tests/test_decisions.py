@@ -1,0 +1,67 @@
+import unittest
+
+from feature_coder.decisions import (
+    MAX_ATTEMPTS,
+    is_capped,
+    next_action,
+    ready_ticket,
+    remaining,
+    validate_no_cycles,
+)
+from feature_coder.models import Ticket
+
+
+def t(tid: str, deps: tuple[str, ...] = ()) -> Ticket:
+    return Ticket(id=tid, title=tid, scope="s", blocked_by=deps)
+
+
+class TestCap(unittest.TestCase):
+    def test_not_capped_below(self) -> None:
+        self.assertFalse(is_capped(1.99, 2.0))
+
+    def test_capped_at_cap(self) -> None:
+        self.assertTrue(is_capped(2.0, 2.0))
+
+    def test_capped_above(self) -> None:
+        self.assertTrue(is_capped(5.0, 2.0))
+
+
+class TestNextAction(unittest.TestCase):
+    def test_green_goes_next(self) -> None:
+        self.assertEqual(next_action(True, 1), "next")
+
+    def test_first_failure_fixes(self) -> None:
+        self.assertEqual(next_action(False, 1), "fix")
+
+    def test_second_failure_fixes(self) -> None:
+        self.assertEqual(next_action(False, 2), "fix")
+
+    def test_third_failure_blocked(self) -> None:
+        self.assertEqual(next_action(False, MAX_ATTEMPTS), "blocked")
+
+
+class TestOrdering(unittest.TestCase):
+    def test_validate_no_cycles_accepts_dag(self) -> None:
+        validate_no_cycles([t("T1"), t("T2", ("T1",)), t("T3", ("T1", "T2"))])
+
+    def test_validate_no_cycles_rejects_cycle(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_no_cycles([t("T1", ("T2",)), t("T2", ("T1",))])
+
+    def test_ready_ticket_respects_deps(self) -> None:
+        tickets = [t("T1"), t("T2", ("T1",)), t("T3")]
+        first = ready_ticket(tickets, set())
+        assert first is not None
+        self.assertEqual(first.id, "T1")
+        second = ready_ticket(tickets, {"T1"})
+        assert second is not None
+        self.assertEqual(second.id, "T2")
+        self.assertIsNone(ready_ticket(tickets, {"T1", "T2", "T3"}))
+
+    def test_remaining(self) -> None:
+        tickets = [t("T1"), t("T2")]
+        self.assertEqual([x.id for x in remaining(tickets, {"T1"})], ["T2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

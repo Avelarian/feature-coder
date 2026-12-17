@@ -1,0 +1,9 @@
+# ADR 0004: cost cap and human signals
+
+Status: accepted.
+
+A hard cost cap per run (default 2 EUR, configurable via `cap_eur`) is checked
+before every ticket attempt; when reached the run stops with status `capped`.
+Cost is estimated from model token usage of the sandbox runs
+(`CODER_PRICE_EUR_PER_1M_TOKENS`, default 3.0 EUR/1M tokens). Ambiguities pause
+the run on `specs/<id>/questions.md` and wait for the `answers` signal.
