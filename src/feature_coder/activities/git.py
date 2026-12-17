@@ -6,24 +6,30 @@ from datetime import timedelta
 
 import mistralai.workflows as workflows
 
-from .. import gitio
-
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
 async def ensure_branch_activity(base: str, branch: str) -> None:
+    from .. import gitio
+
     gitio.ensure_branch(base, branch)
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
 async def fast_forward_activity(target_branch: str, source_branch: str) -> None:
+    from .. import gitio
+
     gitio.fast_forward(target_branch, source_branch)
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
 async def write_file_activity(path: str, content: str, branch: str, message: str) -> str:
+    from .. import gitio
+
     return gitio.write_text(path, content, branch, message)
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
 async def open_pr_activity(head: str, base: str, title: str, body: str) -> str:
+    from .. import gitio
+
     return gitio.open_pr(head, base, title, body)

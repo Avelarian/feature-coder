@@ -11,4 +11,4 @@ os.environ["OTEL_ENABLED"] = "false"
 # fail every activation. Neutralize it for tests (tracing nicety only).
 import mistralai.workflows.core.workflow as _wf_core
 
-_wf_core.set_otel_trace_id_in_current_workflow_execution = lambda: None
+_wf_core.set_otel_trace_id_in_current_workflow_execution = lambda: None  # type: ignore[attr-defined]

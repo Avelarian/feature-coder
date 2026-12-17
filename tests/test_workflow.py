@@ -156,11 +156,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
             async def serve() -> Any:
                 with prepare_workflows([FeatureCoderWorkflow]) as prepared:
                     acts = make_activities(backend) + get_internal_activities()
-                    runner = SandboxedWorkflowRunner(
-                        restrictions=get_sandbox_restrictions().with_passthrough_modules(
-                            "feature_coder"
-                        )
-                    )
+                    runner = SandboxedWorkflowRunner(restrictions=get_sandbox_restrictions())
                     async with Worker(
                         client,
                         task_queue=TASK_QUEUE,

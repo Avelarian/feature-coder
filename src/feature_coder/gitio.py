@@ -15,23 +15,12 @@ from github import Github
 from github.GithubException import GithubException
 from pydantic import BaseModel
 
+from .constants import BASE_BRANCH, PROTECTED_PATHS, TARGET_REPO
 from .models import AgentRunResult, ChecksResult, Spec, Ticket
 
-TARGET_REPO = os.environ.get("FAMBANK_REPO", "Avelarian/fambank")
-BASE_BRANCH = os.environ.get("FAMBANK_BASE_BRANCH", "main")
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
 SANDBOX_IMAGE = os.environ.get("CODER_SANDBOX_IMAGE", "")
-
-PROTECTED_PATHS: tuple[str, ...] = (
-    "AGENTS.md",
-    "GLOSSARY.md",
-    "docs/adr/",
-    ".agents/",
-    ".github/workflows/",
-    ".gitlab-ci.yml",
-    ".circleci/",
-)
 
 
 def _github() -> Github:

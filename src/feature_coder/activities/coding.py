@@ -6,7 +6,6 @@ from datetime import timedelta
 
 import mistralai.workflows as workflows
 
-from .. import gitio
 from ..models import AgentRunResult, Spec, Ticket
 
 
@@ -14,4 +13,6 @@ from ..models import AgentRunResult, Spec, Ticket
 async def run_ticket(
     spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
 ) -> AgentRunResult:
+    from .. import gitio
+
     return gitio.run_agent_in_sandbox(spec, ticket, branch, attempt, fix_report)

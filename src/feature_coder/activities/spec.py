@@ -7,15 +7,16 @@ from datetime import timedelta
 
 import mistralai.workflows as workflows
 
-from .. import gitio, parsing
+from .. import parsing
+from ..constants import BASE_BRANCH
 from ..models import Spec, Ticket
-
-_BASE_BRANCH = "main"
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
 async def load_spec(spec_id: str) -> Spec:
-    return parsing.parse_spec(gitio.read_text(f"specs/{spec_id}/spec.md", gitio.BASE_BRANCH))
+    from .. import gitio
+
+    return parsing.parse_spec(gitio.read_text(f"specs/{spec_id}/spec.md", BASE_BRANCH))
 
 
 def _suggested_breakdown(body: str) -> list[Ticket]:
@@ -44,11 +45,15 @@ async def draft_tickets(spec: Spec) -> str:
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
 async def read_tickets(spec_id: str, branch: str) -> str:
+    from .. import gitio
+
     return gitio.read_text(f"specs/{spec_id}/tickets.md", branch)
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
 async def write_spec_file(spec_id: str, branch: str, filename: str, content: str) -> str:
+    from .. import gitio
+
     return gitio.write_text(
         f"specs/{spec_id}/{filename}", content, branch, f"chore(spec {spec_id}): {filename}"
     )

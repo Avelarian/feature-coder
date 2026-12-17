@@ -23,7 +23,7 @@ from ..activities import (
     slice_checks,
     write_spec_file,
 )
-from ..gitio import BASE_BRANCH
+from ..constants import BASE_BRANCH
 from ..models import AgentRunResult, Spec, SpecRunResult, Ticket, TicketResult
 
 
