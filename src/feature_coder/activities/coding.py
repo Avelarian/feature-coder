@@ -15,4 +15,4 @@ async def run_ticket(
 ) -> AgentRunResult:
     from .. import gitio
 
-    return gitio.run_agent_in_sandbox(spec, ticket, branch, attempt, fix_report)
+    return await gitio.run_agent_in_sandbox(spec, ticket, branch, attempt, fix_report)

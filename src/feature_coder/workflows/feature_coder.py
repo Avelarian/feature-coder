@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 import mistralai.workflows as workflows
+from mistralai.workflows.plugins.mistralai.connectors import uses_connectors
 from typing_extensions import TypedDict
 
 from .. import decisions, parsing
@@ -16,6 +17,7 @@ from ..activities import (
     draft_tickets,
     ensure_branch_activity,
     fast_forward_activity,
+    github_slot,
     load_spec,
     open_pr_activity,
     protected_check,
@@ -33,6 +35,7 @@ class TicketOutcome(TypedDict):
     ticket_result: TicketResult
 
 
+@uses_connectors(github_slot)
 @workflows.workflow.define(name="feature_coder", execution_timeout=timedelta(days=7))
 class FeatureCoderWorkflow:
     def __init__(self) -> None:

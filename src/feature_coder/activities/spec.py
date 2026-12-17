@@ -6,17 +6,23 @@ import re
 from datetime import timedelta
 
 import mistralai.workflows as workflows
+from mistralai.workflows import Depends
+from mistralai.workflows.plugins.mistralai.connectors import ConnectorClient
 
 from .. import parsing
 from ..constants import BASE_BRANCH
 from ..models import Spec, Ticket
+from .slots import github_slot
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
-async def load_spec(spec_id: str) -> Spec:
+async def load_spec(
+    spec_id: str,
+    gh: ConnectorClient | None = Depends(github_slot),  # noqa: B008
+) -> Spec:
     from .. import gitio
 
-    return parsing.parse_spec(await gitio.read_text(f"specs/{spec_id}/spec.md", BASE_BRANCH))
+    return parsing.parse_spec(await gitio.read_text(gh, f"specs/{spec_id}/spec.md", BASE_BRANCH))
 
 
 def _suggested_breakdown(body: str) -> list[Ticket]:
@@ -44,16 +50,26 @@ async def draft_tickets(spec: Spec) -> str:
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=2))
-async def read_tickets(spec_id: str, branch: str) -> str:
+async def read_tickets(
+    spec_id: str,
+    branch: str,
+    gh: ConnectorClient | None = Depends(github_slot),  # noqa: B008
+) -> str:
     from .. import gitio
 
-    return await gitio.read_text(f"specs/{spec_id}/tickets.md", branch)
+    return await gitio.read_text(gh, f"specs/{spec_id}/tickets.md", branch)
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=2))
-async def write_spec_file(spec_id: str, branch: str, filename: str, content: str) -> str:
+@workflows.activity(start_to_close_timeout=timedelta(minutes=5))
+async def write_spec_file(
+    spec_id: str,
+    branch: str,
+    filename: str,
+    content: str,
+    gh: ConnectorClient | None = Depends(github_slot),  # noqa: B008,
+) -> str:
     from .. import gitio
 
     return await gitio.write_text(
-        f"specs/{spec_id}/{filename}", content, branch, f"chore(spec {spec_id}): {filename}"
+        gh, f"specs/{spec_id}/{filename}", content, branch, f"chore(spec {spec_id}): {filename}"
     )
