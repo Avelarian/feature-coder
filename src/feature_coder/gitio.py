@@ -16,12 +16,29 @@ import os
 import shlex
 from typing import Any
 
+import httpx
 from pydantic import BaseModel
 
 from .constants import BASE_BRANCH, PROTECTED_PATHS, TARGET_REPO
 from .models import AgentRunResult, ChecksResult, Spec, Ticket
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
+GITHUB_API = "https://api.github.com"
+
+
+def _env_token() -> str | None:
+    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
+
+async def _rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
+    token = _env_token()
+    if not token:
+        raise RuntimeError("no GITHUB_TOKEN")
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    async with httpx.AsyncClient(base_url=GITHUB_API, headers=headers, timeout=60) as client:
+        return await client.request(method, path, **kwargs)
+
+
 PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
 SANDBOX_IMAGE = os.environ.get("CODER_SANDBOX_IMAGE", "")
 
@@ -57,11 +74,18 @@ async def _run_git_script(script: str) -> str:
     return str(result.text or "")
 
 
+def _repo_url() -> str:
+    token = _env_token()
+    if token:
+        return f"https://x-access-token:{token}@github.com/{TARGET_REPO}.git"
+    return f"https://github.com/{TARGET_REPO}.git"
+
+
 def _clone(branch: str) -> str:
     return (
         "set -e\n"
         f"git clone --depth 50 --branch {branch} "
-        f"https://github.com/{TARGET_REPO}.git /tmp/r\n"
+        f"{_repo_url()} /tmp/r\n"
         "cd /tmp/r\n"
         "git config user.email 'feature-coder@mistral.ai'\n"
         "git config user.name 'feature-coder'\n"
@@ -75,6 +99,25 @@ async def read_text(path: str, branch: str = BASE_BRANCH) -> str:
 
 async def write_text(path: str, content: str, branch: str, message: str) -> str:
     """Create/update a file on a branch and push. Idempotent for identical content."""
+    import base64
+
+    if _env_token():
+        full = f"/repos/{TARGET_REPO}/contents/{path}"
+        existing = await _rest("GET", full, params={"ref": branch})
+        payload: dict[str, Any] = {
+            "message": message,
+            "content": base64.b64encode(content.encode()).decode(),
+            "branch": branch,
+        }
+        if existing.status_code == 200:
+            cur = str(base64.b64decode(existing.json()["content"]).decode("utf-8"))
+            if cur == content:
+                return str(existing.json()["sha"])
+            payload["sha"] = str(existing.json()["sha"])
+        data = await _rest("PUT", full, json=payload)
+        if data.status_code >= 400:
+            raise RuntimeError(f"GitHub {data.status_code}: {data.text[:300]}")
+        return str(data.json()["commit"]["sha"])
     script = (
         _clone(branch)
         + f"git checkout -B {branch} origin/{branch}\n"
@@ -93,8 +136,19 @@ async def ensure_branch(base: str, branch: str) -> None:
     """Create branch from base if missing. Idempotent."""
     if branch == base:
         return
+    if _env_token():
+        resp = await _rest("GET", f"/repos/{TARGET_REPO}/branches/{branch}")
+        if resp.status_code == 200:
+            return
+        ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{base}")
+        await _rest(
+            "POST",
+            f"/repos/{TARGET_REPO}/git/refs",
+            json={"ref": f"refs/heads/{branch}", "sha": ref.json()["object"]["sha"]},
+        )
+        return
     script = (
-        f"git clone --depth 1 --branch {base} https://github.com/{TARGET_REPO}.git /tmp/r\n"
+        f"git clone --depth 1 --branch {base} {_repo_url()} /tmp/r\n"
         "cd /tmp/r\n"
         f"git ls-remote --exit-code origin refs/heads/{branch} >/dev/null 2>&1 || "
         f"(git checkout -b {branch} && git push origin {branch})\n"
@@ -104,6 +158,14 @@ async def ensure_branch(base: str, branch: str) -> None:
 
 async def fast_forward(target_branch: str, source_branch: str) -> None:
     """Point target_branch at source_branch's head (sequential tickets only)."""
+    if _env_token():
+        ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{source_branch}")
+        await _rest(
+            "PATCH",
+            f"/repos/{TARGET_REPO}/git/refs/heads/{target_branch}",
+            json={"sha": ref.json()["object"]["sha"], "force": False},
+        )
+        return
     script = (
         _clone(source_branch)
         + f"git fetch --depth 50 origin {target_branch}\n"
@@ -113,8 +175,13 @@ async def fast_forward(target_branch: str, source_branch: str) -> None:
 
 
 async def changed_files(base: str, head: str) -> list[str]:
+    if _env_token():
+        resp = await _rest("GET", f"/repos/{TARGET_REPO}/compare/{base}...{head}")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
+        return [str(f["filename"]) for f in resp.json().get("files", [])]
     script = (
-        f"git clone https://github.com/{TARGET_REPO}.git /tmp/r\n"
+        f"git clone {_repo_url()} /tmp/r\n"
         "cd /tmp/r\n"
         f"git fetch --depth 50 origin {base} {head}\n"
         f"git diff --name-only origin/{base}...origin/{head}\n"
@@ -173,7 +240,7 @@ async def run_agent_in_sandbox(
     setup = (
         "set -e\n"
         f"git clone --depth 1 --branch {branch} "
-        f"https://github.com/{TARGET_REPO}.git /workspace/fambank\n"
+        f"{_repo_url()} /workspace/fambank\n"
         "cd /workspace/fambank\n"
         "git config user.email 'feature-coder@mistral.ai'\n"
         "git config user.name 'feature-coder'\n"
