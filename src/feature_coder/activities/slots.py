@@ -2,4 +2,4 @@
 
 from mistralai.workflows.plugins.mistralai.connectors import connector
 
-github_slot = connector("github_app")
+github_slot = connector("github_app", run_as="deployment")
