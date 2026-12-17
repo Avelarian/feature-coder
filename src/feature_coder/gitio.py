@@ -1,18 +1,20 @@
-"""All side effects of the chain live here: GitHub I/O and sandbox runs.
+"""All side effects of the chain live here: GitHub REST I/O and sandbox runs.
 
-GitHub access: fine-grained PAT in env GITHUB_TOKEN, scoped to the target repo
-(contents + pull requests only). Sandbox runs use mistralai-agents with a
-MistralSandbox; the sandbox clones the target repo on the ticket branch.
+GitHub access has two interchangeable backends:
+- env GITHUB_TOKEN (fine-grained PAT, fambank contents+PRs only) via plain httpx;
+- otherwise the platform-resolved `github_app` connector credential, reached
+  through the Workflows connectors gateway (used by the deployed worker).
+Sandbox runs use mistralai-agents with a MistralSandbox; the sandbox clones
+the target repo on the ticket branch.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
-import re
 from typing import Any
 
-from github import Github
-from github.GithubException import GithubException
+import httpx
 from pydantic import BaseModel
 
 from .constants import BASE_BRANCH, PROTECTED_PATHS, TARGET_REPO
@@ -21,81 +23,125 @@ from .models import AgentRunResult, ChecksResult, Spec, Ticket
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
 SANDBOX_IMAGE = os.environ.get("CODER_SANDBOX_IMAGE", "")
+GITHUB_API = "https://api.github.com"
 
 
-def _github() -> Github:
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if not token:
-        raise RuntimeError("GITHUB_TOKEN is not set")
-    return Github(token)
+class GitHubError(RuntimeError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"GitHub {status}: {message}")
+        self.status = status
 
 
-def _repo() -> Any:
-    return _github().get_repo(TARGET_REPO)  # PyGithub is untyped
+def _env_token() -> str | None:
+    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
 
 
-def read_text(path: str, branch: str = BASE_BRANCH) -> str:
-    repo = _repo()
-    return str(repo.get_contents(path, ref=branch).decoded_content.decode("utf-8"))
+async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
+    """One GitHub REST call, via env PAT or the connectors gateway."""
+    token = _env_token()
+    if token:
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+        async with httpx.AsyncClient(base_url=GITHUB_API, headers=headers, timeout=60) as client:
+            return await client.request(method, path, **kwargs)
+    from mistralai.workflows.core.auth import RunAs
+    from mistralai.workflows.plugins.mistralai.connectors.gateway import open_gateway_http_client
+
+    async with open_gateway_http_client(
+        "github_app", credentials_name=None, run_as=RunAs.AUTO
+    ) as client:
+        base = str(client.base_url).rstrip("/")
+        url = path if path.startswith("http") else f"{base}{path}"
+        return await client.request(method, url, **kwargs)
 
 
-def write_text(path: str, content: str, branch: str, message: str) -> str:
+async def _gh(method: str, path: str, **kwargs: Any) -> Any:
+    resp = await _request(method, path, **kwargs)
+    if resp.status_code >= 400:
+        raise GitHubError(resp.status_code, resp.text[:300])
+    return resp.json() if resp.content else None
+
+
+async def read_text(path: str, branch: str = BASE_BRANCH) -> str:
+    import base64
+
+    data = await _gh("GET", f"/repos/{TARGET_REPO}/contents/{path}", params={"ref": branch})
+    return str(base64.b64decode(data["content"]).decode("utf-8"))
+
+
+async def write_text(path: str, content: str, branch: str, message: str) -> str:
     """Create or update a file on a branch. Idempotent for identical content."""
-    repo = _repo()
-    try:
-        existing = repo.get_contents(path, ref=branch)
-        if existing.decoded_content.decode("utf-8") == content:
-            return str(existing.sha)
-        result = repo.update_file(path, message, content, existing.sha, branch=branch)
-        return str(result["commit"].sha)
-    except GithubException as exc:
-        if exc.status != 404:
-            raise
-        result = repo.create_file(path, message, content, branch=branch)
-        return str(result["commit"].sha)
+    import base64
+
+    full = f"/repos/{TARGET_REPO}/contents/{path}"
+    existing = await _request("GET", full, params={"ref": branch})
+    payload: dict[str, Any] = {
+        "message": message,
+        "content": base64.b64encode(content.encode()).decode(),
+        "branch": branch,
+    }
+    if existing.status_code == 200:
+        current = base64.b64decode(existing.json()["content"]).decode("utf-8")
+        if current == content:
+            return str(existing.json()["sha"])
+        payload["sha"] = str(existing.json()["sha"])
+    elif existing.status_code != 404:
+        raise GitHubError(existing.status_code, existing.text[:300])
+    data = await _gh("PUT", full, json=payload)
+    return str(data["commit"]["sha"])
 
 
-def ensure_branch(base: str, branch: str) -> None:
+async def ensure_branch(base: str, branch: str) -> None:
     """Create branch from base if missing. Idempotent."""
-    repo = _repo()
     if branch == base:
         return
-    try:
-        repo.get_branch(branch)
+    resp = await _request("GET", f"/repos/{TARGET_REPO}/branches/{branch}")
+    if resp.status_code == 200:
         return
-    except GithubException as exc:
-        if exc.status != 404:
-            raise
-    base_ref = repo.get_git_ref(f"heads/{base}")
-    repo.create_git_ref(f"refs/heads/{branch}", base_ref.object.sha)
+    if resp.status_code != 404:
+        raise GitHubError(resp.status_code, resp.text[:300])
+    ref = await _gh("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{base}")
+    await _gh(
+        "POST",
+        f"/repos/{TARGET_REPO}/git/refs",
+        json={"ref": f"refs/heads/{branch}", "sha": ref["object"]["sha"]},
+    )
 
 
-def fast_forward(target_branch: str, source_branch: str) -> None:
+async def fast_forward(target_branch: str, source_branch: str) -> None:
     """Point target_branch at source_branch's head (sequential tickets only)."""
-    repo = _repo()
-    sha = repo.get_git_ref(f"heads/{source_branch}").object.sha
-    repo.get_git_ref(f"heads/{target_branch}").edit(sha, force=False)
+    ref = await _gh("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{source_branch}")
+    await _gh(
+        "PATCH",
+        f"/repos/{TARGET_REPO}/git/refs/heads/{target_branch}",
+        json={"sha": ref["object"]["sha"], "force": False},
+    )
 
 
-def changed_files(base: str, head: str) -> list[str]:
-    repo = _repo()
-    comparison = repo.compare(base, head)
-    return [f.filename for f in comparison.files]
+async def changed_files(base: str, head: str) -> list[str]:
+    data = await _gh("GET", f"/repos/{TARGET_REPO}/compare/{base}...{head}")
+    return [f["filename"] for f in data.get("files", [])]
 
 
 def protected_paths_untouched(files: list[str]) -> bool:
     return not any(f == p or f.startswith(p) for f in files for p in PROTECTED_PATHS)
 
 
-def open_pr(head: str, base: str, title: str, body: str) -> str:
+async def open_pr(head: str, base: str, title: str, body: str) -> str:
     """Open a PR head->base, or return the existing open one. Idempotent."""
-    repo = _repo()
     owner = TARGET_REPO.split("/", 1)[0]
-    existing = repo.get_pulls(state="open", head=f"{owner}:{head}")
-    for pr in existing:
-        return str(pr.html_url)
-    pr = repo.create_pull(title=title, body=body, head=head, base=base)
-    return str(pr.html_url)
+    existing = await _gh(
+        "GET",
+        f"/repos/{TARGET_REPO}/pulls",
+        params={"state": "open", "head": f"{owner}:{head}"},
+    )
+    if existing:
+        return str(existing[0]["html_url"])
+    pr = await _gh(
+        "POST",
+        f"/repos/{TARGET_REPO}/pulls",
+        json={"title": title, "body": body, "head": head, "base": base},
+    )
+    return str(pr["html_url"])
 
 
 def _usage_total_tokens(events: list[Any]) -> int:
@@ -113,8 +159,7 @@ def _cost_eur(tokens: int) -> float:
 
 
 def _clone_setup_script(branch: str) -> str:
-    token = os.environ.get("GITHUB_TOKEN", "")
-    repo_url = f"https://x-access-token:{token}@github.com/{TARGET_REPO}.git"
+    repo_url = f"https://github.com/{TARGET_REPO}.git"
     return (
         "set -e\n"
         f"git clone --depth 1 --branch {branch} {repo_url} /workspace/fambank\n"
@@ -124,20 +169,10 @@ def _clone_setup_script(branch: str) -> str:
     )
 
 
-def _parse_json_block(text: str, model_cls: type[BaseModel]) -> BaseModel:
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if not match:
-        raise ValueError(f"agent output has no JSON block: {text[:400]}")
-    return model_cls.model_validate_json(match.group(0))
-
-
 def run_agent_in_sandbox(
     spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
 ) -> AgentRunResult:
-    """Run the coder agent in a fresh MistralSandbox seeded with the branch.
-
-    Returns commit SHA, report, questions.md content and cost estimate.
-    """
+    """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
     from .agent import build_coder_agent
 
     class CoderOutput(BaseModel):
@@ -151,8 +186,6 @@ def run_agent_in_sandbox(
 
     async def on_event(event: Any) -> None:
         events.append(event)
-
-    import asyncio
 
     result = asyncio.run(agent.run(prompt, output_type=CoderOutput, on_event=on_event))
     output = getattr(result, "output", None)
@@ -169,7 +202,6 @@ def run_agent_in_sandbox(
 def run_slice_checks(branch: str) -> ChecksResult:
     """Boot Postgres and run fmt/clippy/test in a fresh sandbox on the branch."""
     from mistralai import agents
-    from pydantic import BaseModel
 
     class ChecksOutput(BaseModel):
         ok: bool
@@ -199,9 +231,6 @@ def run_slice_checks(branch: str) -> ChecksResult:
         max_iterations=8,
         environment=sandbox,
     )
-
-    import asyncio
-
     result = asyncio.run(verifier.run("Verify the branch now.", output_type=ChecksOutput))
     output = getattr(result, "output", None)
     if output is None or not isinstance(output, ChecksOutput):
@@ -228,10 +257,10 @@ Branch: {branch} (already cloned at /workspace/fambank, checked out on {branch})
 Rules:
 - TDD: write a failing test first, then make it pass, then refactor.
 - Never modify protected paths: {", ".join(PROTECTED_PATHS)}.
-- Never push to the default branch. Commit on {branch} only.
+- Never push to the default branch. Commit and push on {branch} only.
 - If the ticket is ambiguous, write your questions to specs/{spec.spec_id}/questions.md.
 {fix_section}
-When done, commit everything on {branch} and answer with the CoderOutput JSON:
+When done, commit and push {branch}, then answer with the CoderOutput JSON:
 commit_sha = full HEAD commit SHA, report = what you did and test results,
 questions = content of questions.md if you wrote one, else "".
 """

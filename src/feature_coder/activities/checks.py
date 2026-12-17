@@ -20,5 +20,5 @@ async def slice_checks(branch: str) -> ChecksResult:
 async def protected_check(base: str, head: str) -> bool:
     from .. import gitio
 
-    files = gitio.changed_files(base, head)
+    files = await gitio.changed_files(base, head)
     return gitio.protected_paths_untouched(files)
