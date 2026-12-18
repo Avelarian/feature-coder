@@ -12,6 +12,7 @@ of the ticket branch and bound to the target repo.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 from typing import Any
@@ -28,6 +29,28 @@ GITHUB_API = "https://api.github.com"
 
 def _env_token() -> str | None:
     return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
+
+@contextlib.contextmanager
+def _agent_model_key() -> Any:
+    """Point mistralai-agents at AGENT_API_KEY (model access) when bound.
+
+    The deployment's service-account key can call the Workflows API but not
+    /v1/models, so sandbox agent runs need the user's model key.
+    """
+    override = os.environ.get("AGENT_API_KEY")
+    if not override:
+        yield
+        return
+    old = os.environ.get("MISTRAL_API_KEY")
+    os.environ["MISTRAL_API_KEY"] = override
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("MISTRAL_API_KEY", None)
+        else:
+            os.environ["MISTRAL_API_KEY"] = old
 
 
 async def _rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
@@ -72,9 +95,10 @@ async def _run_git_script(script: str) -> str:
             )
         ),
     )
-    result = await runner.run(
-        f"Run this shell script exactly and report its full output:\n```\n{script}\n```"
-    )
+    with _agent_model_key():
+        result = await runner.run(
+            f"Run this shell script exactly and report its full output:\n```\n{script}\n```"
+        )
     return str(result.text or "")
 
 
@@ -284,7 +308,8 @@ async def run_agent_in_sandbox(
     async def on_event(event: Any) -> None:
         events.append(event)
 
-    result = await agent.run(prompt, output_type=CoderOutput, on_event=on_event)
+    with _agent_model_key():
+        result = await agent.run(prompt, output_type=CoderOutput, on_event=on_event)
     output = getattr(result, "output", None)
     if output is None or not isinstance(output, CoderOutput):
         raise RuntimeError(f"coder agent did not return structured output: {result!r}")
@@ -327,7 +352,8 @@ async def run_slice_checks(branch: str) -> ChecksResult:
         max_iterations=8,
         environment=sandbox,
     )
-    result = await verifier.run("Verify the branch now.", output_type=ChecksOutput)
+    with _agent_model_key():
+        result = await verifier.run("Verify the branch now.", output_type=ChecksOutput)
     output = getattr(result, "output", None)
     if output is None or not isinstance(output, ChecksOutput):
         return ChecksResult(ok=False, log=f"verifier produced no output: {result!r}")
