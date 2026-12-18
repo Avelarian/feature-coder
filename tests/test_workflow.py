@@ -1,0 +1,332 @@
+"""Workflow tests: time-skipping Temporal env, mocked activities.
+
+Covers: happy path, fail->fix->green, 3 failures -> blocked, questions ->
+answers signal, cost cap, and idempotent PR opening across runs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from typing import Any
+
+from mistralai.workflows import prepare_workflows
+from mistralai.workflows.core.sandbox import get_sandbox_restrictions
+from mistralai.workflows.testing.test_worker import get_internal_activities
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
+from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
+
+from feature_coder.models import AgentRunResult, ChecksResult, Spec, SpecRunResult, Ticket
+from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
+
+SPEC = Spec(spec_id="001", title="Family bank core", status="draft", body="Body with breakdown")
+TICKETS_MD = """---
+spec_id: "001"
+---
+
+# Tickets
+
+## T1: Domain types
+
+- scope: src/domain
+- blocked_by: []
+
+## T2: Postgres repo
+
+- scope: src/repo
+- blocked_by: [T1]
+"""
+
+TICKETS_MD_7 = """---
+spec_id: "001"
+---
+
+# Tickets
+
+## T1: Domain types
+
+- scope: src/domain
+- blocked_by: []
+
+## T2: Postgres repo
+
+- scope: src/repo
+- blocked_by: [T1]
+
+## T3: JWT gateway
+
+- scope: src/auth
+- blocked_by: [T2]
+
+## T4: POST transactions
+
+- scope: src/tx
+- blocked_by: [T3]
+
+## T5: GET transactions
+
+- scope: src/tx
+- blocked_by: [T4]
+
+## T6: Angular login
+
+- scope: web/login
+- blocked_by: [T5]
+
+## T7: Angular transactions
+
+- scope: web/tx
+- blocked_by: [T6]
+"""
+
+TASK_QUEUE = "feature-coder-test"
+
+
+class FakeBackend:
+    """Shared fake GitHub state; records activity calls. PRs keyed by head branch."""
+
+    def __init__(
+        self,
+        checks_plan: list[bool] | None = None,
+        questions: str = "",
+        cost: float = 0.1,
+        integrated: set[str] | None = None,
+        tickets_md: str = TICKETS_MD,
+    ):
+        self.checks_plan = list(checks_plan or [True])
+        self.questions = questions
+        self.cost = cost
+        self.integrated = integrated or set()
+        self.tickets_md = tickets_md
+        self.prs: dict[str, str] = {}
+        self.calls: list[str] = []
+        self.written: dict[str, str] = {}
+        self._check_idx = 0
+
+    def next_check(self) -> bool:
+        if self._check_idx < len(self.checks_plan):
+            ok = self.checks_plan[self._check_idx]
+            self._check_idx += 1
+            return ok
+        return True
+
+
+def make_activities(backend: FakeBackend) -> list[Any]:
+    from collections.abc import Callable
+    from typing import TypeVar
+
+    import temporalio.activity
+
+    F = TypeVar("F", bound=Callable[..., Any])
+
+    def act(fn: F) -> F:
+        return temporalio.activity.defn(name=fn.__name__)(fn)
+
+    @act
+    async def load_spec(spec_id: str) -> Spec:
+        backend.calls.append("load_spec")
+        return SPEC
+
+    @act
+    async def draft_tickets(spec: Spec) -> str:
+        backend.calls.append("draft_tickets")
+        return backend.tickets_md
+
+    @act
+    async def write_spec_file(spec_id: str, branch: str, filename: str, content: str) -> str:
+        backend.calls.append(f"write_spec_file:{filename}")
+        backend.written[filename] = content
+        return "sha"
+
+    @act
+    async def ensure_branch_activity(base: str, branch: str) -> None:
+        backend.calls.append(f"ensure_branch:{branch}")
+
+    @act
+    async def run_ticket(
+        spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
+    ) -> AgentRunResult:
+        backend.calls.append(f"run_ticket:{ticket.id}:a{attempt}")
+        return AgentRunResult(
+            commit_sha=f"sha-{ticket.id}-a{attempt}",
+            report="did the thing",
+            questions=backend.questions if (attempt == 1 and ticket.id == "T1") else "",
+            cost_eur=backend.cost,
+        )
+
+    @act
+    async def slice_checks(branch: str) -> ChecksResult:
+        ok = backend.next_check()
+        backend.calls.append(f"slice_checks:{branch}:{'ok' if ok else 'fail'}")
+        return ChecksResult(ok=ok, log="log")
+
+    @act
+    async def protected_check(base: str, head: str) -> bool:
+        backend.calls.append("protected_check")
+        return True
+
+    @act
+    async def fast_forward_activity(target: str, source: str) -> None:
+        backend.calls.append(f"ff:{source}->{target}")
+
+    @act
+    async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
+        backend.calls.append(f"ticket_integrated:{ticket_id}")
+        return ticket_id in backend.integrated
+
+    @act
+    async def open_pr_activity(head: str, base: str, title: str, body: str) -> str:
+        backend.calls.append(f"open_pr:{head}")
+        if head not in backend.prs:
+            backend.prs[head] = f"https://github.com/x/y/pull/{len(backend.prs) + 1}"
+        return backend.prs[head]
+
+    return [
+        load_spec,
+        draft_tickets,
+        write_spec_file,
+        ensure_branch_activity,
+        run_ticket,
+        slice_checks,
+        protected_check,
+        fast_forward_activity,
+        open_pr_activity,
+        ticket_integrated,
+    ]
+
+
+class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
+    async def _run_workflow(
+        self,
+        backend: FakeBackend,
+        workflow_id: str,
+        cap_eur: float = 2.0,
+        signal_after_start: Any = None,
+    ) -> SpecRunResult:
+        env = await WorkflowEnvironment.start_time_skipping()
+        try:
+            client = env.client
+
+            async def serve() -> Any:
+                with prepare_workflows([FeatureCoderWorkflow]) as prepared:
+                    acts = make_activities(backend) + get_internal_activities()
+                    runner = SandboxedWorkflowRunner(restrictions=get_sandbox_restrictions())
+                    async with Worker(
+                        client,
+                        task_queue=TASK_QUEUE,
+                        workflows=prepared,
+                        activities=acts,
+                        workflow_runner=runner,
+                    ):
+                        wf_cls: Any = prepared[0]
+                        handle: Any = await client.start_workflow(
+                            wf_cls,
+                            {"spec_id": "001", "cap_eur": cap_eur},
+                            id=workflow_id,
+                            task_queue=TASK_QUEUE,
+                        )
+                        if signal_after_start is not None:
+                            await asyncio.sleep(0.2)
+                            await signal_after_start(handle)
+                        return await handle.result()
+
+            raw = await serve()
+            return self._as_result(raw)
+        finally:
+            await env.shutdown()
+
+    @staticmethod
+    def _as_result(raw: Any) -> SpecRunResult:
+        from feature_coder.models import TicketResult
+
+        if isinstance(raw, SpecRunResult):
+            return raw
+        if isinstance(raw, dict) and set(raw) == {"result"}:
+            raw = raw["result"]
+        return SpecRunResult(
+            spec_id=raw["spec_id"],
+            status=raw["status"],
+            pr_url=raw.get("pr_url", ""),
+            tickets=[TicketResult(**t) for t in raw.get("tickets", [])],
+            total_cost_eur=raw.get("total_cost_eur", 0.0),
+        )
+
+    async def test_happy_path(self) -> None:
+        backend = FakeBackend()
+        result = await self._run_workflow(
+            backend, "wf-happy", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(result.tickets), 2)
+        self.assertTrue(all(t.status == "green" and t.attempts == 1 for t in result.tickets))
+        self.assertTrue(result.pr_url.startswith("https://"))
+        self.assertIn("open_pr:spec/001", backend.calls)
+
+    async def test_fail_fix_then_green(self) -> None:
+        backend = FakeBackend(checks_plan=[False, False, True])
+        result = await self._run_workflow(
+            backend, "wf-fix", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        t1 = result.tickets[0]
+        self.assertEqual(t1.status, "green")
+        self.assertEqual(t1.attempts, 3)
+
+    async def test_three_failures_blocked(self) -> None:
+        backend = FakeBackend(checks_plan=[False, False, False])
+        result = await self._run_workflow(
+            backend, "wf-blocked", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.tickets[0].status, "blocked")
+        self.assertEqual(result.tickets[0].attempts, 3)
+        self.assertEqual(result.pr_url, "")
+
+    async def test_questions_pause_on_answers_signal(self) -> None:
+        backend = FakeBackend(questions="Why is the sky blue?", checks_plan=[True])
+
+        async def signals(h: Any) -> None:
+            await h.signal("tickets_approved")
+            await h.signal("answers", "Because of Rayleigh scattering.")
+
+        result = await self._run_workflow(backend, "wf-q", signal_after_start=signals)
+        self.assertEqual(result.status, "completed")
+        self.assertIn("questions.md", backend.written)
+        self.assertIn("Why is the sky blue?", backend.written["questions.md"])
+
+    async def test_cost_cap(self) -> None:
+        backend = FakeBackend(cost=1.5)
+        result = await self._run_workflow(
+            backend,
+            "wf-cap",
+            cap_eur=2.0,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "capped")
+        self.assertGreaterEqual(result.total_cost_eur, 2.0)
+
+    async def test_resume_skips_integrated_tickets(self) -> None:
+        backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
+        result = await self._run_workflow(
+            backend, "wf-resume", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        model_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
+        self.assertEqual(sorted(c.split(":")[1] for c in model_calls), ["T4", "T5", "T6", "T7"])
+        self.assertEqual([t.ticket_id for t in result.tickets], ["T4", "T5", "T6", "T7"])
+
+    async def test_open_pr_idempotent_across_runs(self) -> None:
+        backend = FakeBackend()
+        r1 = await self._run_workflow(
+            backend, "wf-pr-1", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        r2 = await self._run_workflow(
+            backend, "wf-pr-2", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(r1.pr_url, r2.pr_url)
+        self.assertEqual(len(backend.prs), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
