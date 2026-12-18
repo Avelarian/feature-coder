@@ -2,6 +2,7 @@ import unittest
 
 from feature_coder.decisions import (
     MAX_ATTEMPTS,
+    check_outcome,
     is_capped,
     next_action,
     ready_ticket,
@@ -65,3 +66,15 @@ class TestOrdering(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCheckOutcome(unittest.TestCase):
+    def test_green_is_ok(self) -> None:
+        self.assertEqual(check_outcome("green"), "ok")
+
+    def test_red_is_code_failure(self) -> None:
+        self.assertEqual(check_outcome("red"), "code_failure")
+
+    def test_pending_missing_timeout_are_infra(self) -> None:
+        for state in ("pending", "missing", "timeout"):
+            self.assertEqual(check_outcome(state), "infra")

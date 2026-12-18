@@ -17,7 +17,7 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
-from feature_coder.models import AgentRunResult, ChecksResult, Spec, SpecRunResult, Ticket
+from feature_coder.models import AgentRunResult, CheckStatus, Spec, SpecRunResult, Ticket
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 SPEC = Spec(spec_id="001", title="Family bank core", status="draft", body="Body with breakdown")
@@ -93,8 +93,10 @@ class FakeBackend:
         cost: float = 0.1,
         integrated: set[str] | None = None,
         tickets_md: str = TICKETS_MD,
+        check_plan: list[str] | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
+        self.check_plan = list(check_plan or ["green"])
         self.questions = questions
         self.cost = cost
         self.integrated = integrated or set()
@@ -103,6 +105,7 @@ class FakeBackend:
         self.calls: list[str] = []
         self.written: dict[str, str] = {}
         self._check_idx = 0
+        self._poll_idx = 0
 
     def next_check(self) -> bool:
         if self._check_idx < len(self.checks_plan):
@@ -156,10 +159,21 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         )
 
     @act
-    async def slice_checks(branch: str) -> ChecksResult:
-        ok = backend.next_check()
-        backend.calls.append(f"slice_checks:{branch}:{'ok' if ok else 'fail'}")
-        return ChecksResult(ok=ok, log="log")
+    async def commit_sha(branch: str) -> str:
+        backend.calls.append(f"commit_sha:{branch}")
+        return f"sha-{branch}"
+
+    @act
+    async def poll_checks(sha: str) -> CheckStatus:
+        state = (
+            backend.check_plan[backend._poll_idx]
+            if backend._poll_idx < len(backend.check_plan)
+            else backend.check_plan[-1]
+        )
+        backend._poll_idx += 1
+        backend.calls.append(f"poll_checks:{state}")
+        log = "failing job log excerpt" if state == "red" else ""
+        return CheckStatus(state=state, log=log)
 
     @act
     async def protected_check(base: str, head: str) -> bool:
@@ -188,7 +202,8 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         write_spec_file,
         ensure_branch_activity,
         run_ticket,
-        slice_checks,
+        commit_sha,
+        poll_checks,
         protected_check,
         fast_forward_activity,
         open_pr_activity,
@@ -264,7 +279,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("open_pr:spec/001", backend.calls)
 
     async def test_fail_fix_then_green(self) -> None:
-        backend = FakeBackend(checks_plan=[False, False, True])
+        backend = FakeBackend(check_plan=["red", "red", "green"])
         result = await self._run_workflow(
             backend, "wf-fix", signal_after_start=lambda h: h.signal("tickets_approved")
         )
@@ -274,7 +289,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t1.attempts, 3)
 
     async def test_three_failures_blocked(self) -> None:
-        backend = FakeBackend(checks_plan=[False, False, False])
+        backend = FakeBackend(check_plan=["red", "red", "red"])
         result = await self._run_workflow(
             backend, "wf-blocked", signal_after_start=lambda h: h.signal("tickets_approved")
         )
@@ -284,7 +299,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.pr_url, "")
 
     async def test_questions_pause_on_answers_signal(self) -> None:
-        backend = FakeBackend(questions="Why is the sky blue?", checks_plan=[True])
+        backend = FakeBackend(questions="Why is the sky blue?", check_plan=["green"])
 
         async def signals(h: Any) -> None:
             await h.signal("tickets_approved")
@@ -315,6 +330,23 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         model_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
         self.assertEqual(sorted(c.split(":")[1] for c in model_calls), ["T4", "T5", "T6", "T7"])
         self.assertEqual([t.ticket_id for t in result.tickets], ["T4", "T5", "T6", "T7"])
+
+    async def test_ci_timeout_is_infra(self) -> None:
+        backend = FakeBackend(check_plan=["pending"])
+        result = await self._run_workflow(
+            backend, "wf-cito", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("infra", result.tickets[0].report.lower())
+        self.assertIn("timeout", result.tickets[0].report.lower())
+
+    async def test_check_runs_missing_then_timeout(self) -> None:
+        backend = FakeBackend(check_plan=["missing"])
+        result = await self._run_workflow(
+            backend, "wf-missing", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("timeout", result.tickets[0].report.lower())
 
     async def test_open_pr_idempotent_across_runs(self) -> None:
         backend = FakeBackend()

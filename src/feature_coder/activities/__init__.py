@@ -1,6 +1,6 @@
 """Temporal activities. Each wraps gitio (the only place with side effects)."""
 
-from .checks import protected_check, slice_checks
+from .checks import commit_sha, poll_checks, protected_check
 from .coding import run_ticket
 from .git import (
     ensure_branch_activity,
@@ -12,15 +12,16 @@ from .git import (
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
 
 __all__ = [
+    "commit_sha",
     "draft_tickets",
     "ensure_branch_activity",
     "fast_forward_activity",
     "load_spec",
     "open_pr_activity",
+    "poll_checks",
     "protected_check",
     "read_tickets",
     "run_ticket",
-    "slice_checks",
     "ticket_integrated",
     "write_file_activity",
     "write_spec_file",

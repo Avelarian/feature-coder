@@ -6,6 +6,17 @@ from .models import Ticket
 
 MAX_ATTEMPTS = 3
 DEFAULT_CAP_EUR = 2.0
+CI_POLL_SECONDS = 60
+CI_TIMEOUT_MINUTES = 30
+
+
+def check_outcome(state: str) -> str:
+    """Map a CI check state to 'ok' | 'code_failure' | 'infra'."""
+    if state == "green":
+        return "ok"
+    if state == "red":
+        return "code_failure"
+    return "infra"  # pending/missing/timeout: no verdict from CI = infra
 
 
 def is_capped(spent_eur: float, cap_eur: float) -> bool:
