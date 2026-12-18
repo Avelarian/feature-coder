@@ -344,12 +344,14 @@ async def run_slice_checks(branch: str) -> ChecksResult:
         model=CODER_MODEL,
         name="slice-checker",
         instructions=(
-            "You verify a ticket branch. Run exactly: cargo fmt --all -- --check, "
-            "cargo clippy --workspace --all-targets -- -D warnings, "
-            "cargo test --workspace (boot Postgres first if tests need it). "
-            "Then answer with the ChecksOutput JSON: ok=true only if all three pass."
+            "You verify a ticket branch already cloned at /workspace/fambank. "
+            "Do NOT explore or read files. Immediately run, in order, from /workspace/fambank: "
+            "1) cargo fmt --all -- --check; "
+            "2) cargo clippy --workspace --all-targets -- -D warnings; "
+            "3) cargo test --workspace (Postgres is already booted if needed). "
+            "Then answer with the ChecksOutput JSON: ok=true only if all three pass, log = combined output."
         ),
-        max_iterations=8,
+        max_iterations=12,
         environment=sandbox,
     )
     with _agent_model_key():
