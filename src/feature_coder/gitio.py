@@ -233,6 +233,39 @@ async def changed_files(base: str, head: str) -> list[str]:
     ]
 
 
+async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
+    """True if the latest ticket branch head is an ancestor of spec_branch.
+
+    Uses the compare API: compare(spec...ticket) is "behind"/"identical" when
+    the ticket head is contained in the spec branch (git merge-base semantics).
+    """
+    if _env_token():
+        prefix = f"ticket/{spec_id}-{ticket_id}-a"
+        resp = await _rest("GET", f"/repos/{TARGET_REPO}/branches", params={"per_page": 100})
+        if resp.status_code >= 400:
+            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
+        candidates = [b["name"] for b in resp.json() if b["name"].startswith(prefix)]
+        if not candidates:
+            return False
+        branch = sorted(candidates)[-1]  # highest attempt number
+        cmp = await _rest("GET", f"/repos/{TARGET_REPO}/compare/{spec_branch}...{branch}")
+        if cmp.status_code >= 400:
+            raise RuntimeError(f"GitHub {cmp.status_code}: {cmp.text[:300]}")
+        return cmp.json().get("status") in ("behind", "identical")
+    # sandbox fallback: git merge-base --is-ancestor
+    prefix = f"ticket/{spec_id}-{ticket_id}-a*"
+    script = (
+        f"git clone --depth 50 {_repo_url()} /tmp/r\n"
+        "cd /tmp/r\n"
+        f"git fetch --depth 50 origin {spec_branch} "
+        f"'refs/heads/{prefix}:refs/remotes/origin/ticket/*'\n"
+        f"BR=$(git branch -r --list 'origin/{prefix}' | sort -V | tail -1)\n"
+        f'[ -n "$BR" ] && git merge-base --is-ancestor "$BR" origin/{spec_branch}\n'
+    )
+    out = await _run_git_script(script)
+    return out.strip().splitlines()[-1] == "0" if out.strip() else False
+
+
 def protected_paths_untouched(files: list[str]) -> bool:
     return not any(f == p or f.startswith(p) for f in files for p in PROTECTED_PATHS)
 

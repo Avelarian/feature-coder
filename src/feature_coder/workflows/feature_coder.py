@@ -21,6 +21,7 @@ from ..activities import (
     protected_check,
     run_ticket,
     slice_checks,
+    ticket_integrated,
     write_spec_file,
 )
 from ..constants import BASE_BRANCH
@@ -62,6 +63,9 @@ class FeatureCoderWorkflow:
         decisions.validate_no_cycles(tickets)
 
         done: set[str] = set()
+        for t in tickets:
+            if await ticket_integrated(spec_branch, spec_id, t.id):
+                done.add(t.id)
         spent = 0.0
         while result.status == "completed":
             if decisions.is_capped(spent, cap_eur):

@@ -38,6 +38,48 @@ spec_id: "001"
 - blocked_by: [T1]
 """
 
+TICKETS_MD_7 = """---
+spec_id: "001"
+---
+
+# Tickets
+
+## T1: Domain types
+
+- scope: src/domain
+- blocked_by: []
+
+## T2: Postgres repo
+
+- scope: src/repo
+- blocked_by: [T1]
+
+## T3: JWT gateway
+
+- scope: src/auth
+- blocked_by: [T2]
+
+## T4: POST transactions
+
+- scope: src/tx
+- blocked_by: [T3]
+
+## T5: GET transactions
+
+- scope: src/tx
+- blocked_by: [T4]
+
+## T6: Angular login
+
+- scope: web/login
+- blocked_by: [T5]
+
+## T7: Angular transactions
+
+- scope: web/tx
+- blocked_by: [T6]
+"""
+
 TASK_QUEUE = "feature-coder-test"
 
 
@@ -45,11 +87,18 @@ class FakeBackend:
     """Shared fake GitHub state; records activity calls. PRs keyed by head branch."""
 
     def __init__(
-        self, checks_plan: list[bool] | None = None, questions: str = "", cost: float = 0.1
+        self,
+        checks_plan: list[bool] | None = None,
+        questions: str = "",
+        cost: float = 0.1,
+        integrated: set[str] | None = None,
+        tickets_md: str = TICKETS_MD,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.questions = questions
         self.cost = cost
+        self.integrated = integrated or set()
+        self.tickets_md = tickets_md
         self.prs: dict[str, str] = {}
         self.calls: list[str] = []
         self.written: dict[str, str] = {}
@@ -82,7 +131,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     @act
     async def draft_tickets(spec: Spec) -> str:
         backend.calls.append("draft_tickets")
-        return TICKETS_MD
+        return backend.tickets_md
 
     @act
     async def write_spec_file(spec_id: str, branch: str, filename: str, content: str) -> str:
@@ -122,6 +171,11 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         backend.calls.append(f"ff:{source}->{target}")
 
     @act
+    async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
+        backend.calls.append(f"ticket_integrated:{ticket_id}")
+        return ticket_id in backend.integrated
+
+    @act
     async def open_pr_activity(head: str, base: str, title: str, body: str) -> str:
         backend.calls.append(f"open_pr:{head}")
         if head not in backend.prs:
@@ -138,6 +192,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         protected_check,
         fast_forward_activity,
         open_pr_activity,
+        ticket_integrated,
     ]
 
 
@@ -250,6 +305,16 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.status, "capped")
         self.assertGreaterEqual(result.total_cost_eur, 2.0)
+
+    async def test_resume_skips_integrated_tickets(self) -> None:
+        backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
+        result = await self._run_workflow(
+            backend, "wf-resume", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        model_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
+        self.assertEqual(sorted(c.split(":")[1] for c in model_calls), ["T4", "T5", "T6", "T7"])
+        self.assertEqual([t.ticket_id for t in result.tickets], ["T4", "T5", "T6", "T7"])
 
     async def test_open_pr_idempotent_across_runs(self) -> None:
         backend = FakeBackend()
