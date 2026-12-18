@@ -30,7 +30,15 @@ def build_coder_agent(
     fix_mode: bool = False, setup_script: str = "", push_repo: bool = False
 ) -> agents.Agent:
     instructions = BASE_INSTRUCTIONS + (FIX_MODE_INSTRUCTIONS if fix_mode else "")
-    header_bindings = [agents.GitHubBinding(repos=(TARGET_REPO,))] if push_repo else []
+    import os as _os
+
+    # Prefer the env PAT embedded in the clone URL; GitHubBinding needs Sandbox
+    # Proxy, which is unavailable in some deployments.
+    header_bindings = (
+        [agents.GitHubBinding(repos=(TARGET_REPO,))]
+        if push_repo and not (_os.environ.get("GITHUB_TOKEN") or _os.environ.get("GH_TOKEN"))
+        else []
+    )
     if SANDBOX_IMAGE:
         sandbox = agents.MistralSandbox(
             image=SANDBOX_IMAGE,

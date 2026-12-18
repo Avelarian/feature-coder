@@ -59,12 +59,16 @@ async def _run_git_script(script: str) -> str:
             agents.MistralSandbox(
                 image=SANDBOX_IMAGE,
                 network=agents.Network.all(),
-                header_bindings=[agents.GitHubBinding(repos=(TARGET_REPO,))],
+                header_bindings=(
+                    [agents.GitHubBinding(repos=(TARGET_REPO,))] if not _env_token() else []
+                ),
             )
             if SANDBOX_IMAGE
             else agents.MistralSandbox(
                 network=agents.Network.all(),
-                header_bindings=[agents.GitHubBinding(repos=(TARGET_REPO,))],
+                header_bindings=(
+                    [agents.GitHubBinding(repos=(TARGET_REPO,))] if not _env_token() else []
+                ),
             )
         ),
     )
@@ -308,7 +312,7 @@ async def run_slice_checks(branch: str) -> ChecksResult:
     )
     sandbox = agents.MistralSandbox(
         network=agents.Network.all(),
-        header_bindings=[agents.GitHubBinding(repos=(TARGET_REPO,))],
+        header_bindings=([agents.GitHubBinding(repos=(TARGET_REPO,))] if not _env_token() else []),
         setup_script=setup,
     )
     verifier = agents.Agent(
