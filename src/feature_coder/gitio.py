@@ -349,7 +349,8 @@ async def run_slice_checks(branch: str) -> ChecksResult:
             "1) cargo fmt --all -- --check; "
             "2) cargo clippy --workspace --all-targets -- -D warnings; "
             "3) cargo test --workspace (Postgres is already booted if needed). "
-            "Then answer with the ChecksOutput JSON: ok=true only if all three pass, log = combined output."
+            "Then answer with the ChecksOutput JSON: ok=true only if all three pass, "
+            "log = combined output."
         ),
         max_iterations=12,
         environment=sandbox,
