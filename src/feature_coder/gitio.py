@@ -93,6 +93,17 @@ def _clone(branch: str) -> str:
 
 
 async def read_text(path: str, branch: str = BASE_BRANCH) -> str:
+    """Read a repo file: REST via env PAT, else git in a sandbox."""
+    import base64
+
+    if _env_token():
+        resp = await _rest("GET", f"/repos/{TARGET_REPO}/contents/{path}", params={"ref": branch})
+        if resp.status_code >= 400:
+            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        if data.get("encoding") == "base64":
+            return str(base64.b64decode(data["content"]).decode("utf-8"))
+        return str(data.get("content", ""))
     script = _clone(branch) + f"cat {path}\n"
     return await _run_git_script(script)
 
@@ -199,7 +210,24 @@ def protected_paths_untouched(files: list[str]) -> bool:
 
 
 async def open_pr(head: str, base: str, title: str, body: str) -> str:
-    """Open a PR head->base via gh, or return the existing open one. Idempotent."""
+    """Open a PR head->base, or return the existing open one. Idempotent."""
+    if _env_token():
+        owner = TARGET_REPO.split("/", 1)[0]
+        resp = await _rest(
+            "GET",
+            f"/repos/{TARGET_REPO}/pulls",
+            params={"state": "open", "head": f"{owner}:{head}"},
+        )
+        if resp.status_code < 400 and resp.json():
+            return str(resp.json()[0]["html_url"])
+        resp = await _rest(
+            "POST",
+            f"/repos/{TARGET_REPO}/pulls",
+            json={"title": title, "body": body, "head": head, "base": base},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
+        return str(resp.json()["html_url"])
     script = (
         _clone(base) + f"URL=$(gh pr list --repo {TARGET_REPO} --state open --head {head} "
         "--json url --jq '.[0].url // empty')\n"
