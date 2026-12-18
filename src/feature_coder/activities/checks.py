@@ -9,7 +9,7 @@ import mistralai.workflows as workflows
 from ..models import ChecksResult
 
 
-@workflows.activity(start_to_close_timeout=timedelta(hours=2))
+@workflows.activity(start_to_close_timeout=timedelta(hours=2), retry_policy_max_attempts=5)
 async def slice_checks(branch: str) -> ChecksResult:
     from .. import gitio
 
