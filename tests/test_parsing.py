@@ -105,3 +105,25 @@ class TestParseTickets(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSuggestedBreakdown(unittest.TestCase):
+    def test_extracts_all_numbered_items(self) -> None:
+        from feature_coder.activities.spec import _suggested_breakdown
+        from feature_coder.parsing import parse_spec
+
+        spec = parse_spec(SPEC_MD)
+        body = spec.body + (
+            "\n## Suggested ticket breakdown (small, sequential)\n\n"
+            "1. Domain types + unit tests.\n"
+            "2. Postgres repository layer.\n"
+            "3. JWT auth gateway.\n"
+            "4. POST /transactions.\n"
+            "5. GET /transactions.\n"
+            "6. Angular login page.\n"
+            "7. Angular transactions page (list + create).\n"
+        )
+        tickets = _suggested_breakdown(body)
+        self.assertEqual([t.id for t in tickets], [f"T{i}" for i in range(1, 8)])
+        self.assertEqual(tickets[1].blocked_by, ("T1",))
+        self.assertEqual(tickets[0].blocked_by, ())

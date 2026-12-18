@@ -23,7 +23,7 @@ async def load_spec(
 
 def _suggested_breakdown(body: str) -> list[Ticket]:
     match = re.search(
-        r"^#+\s*Suggested ticket breakdown.*$\n(.*?)(?=^#+\s|\Z)", body, re.MULTILINE | re.DOTALL
+        r"^#+\s*Suggested ticket breakdown[^\n]*\n(.*?)(?=^#+\s|\Z)", body, re.MULTILINE | re.DOTALL
     )
     if not match:
         raise ValueError("spec has no 'Suggested ticket breakdown' section")
