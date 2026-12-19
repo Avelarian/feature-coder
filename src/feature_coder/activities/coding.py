@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-import mistralai.workflows as workflows
-
+from .. import decisions
 from ..models import AgentRunResult, Spec, Ticket
+from .heartbeat import heartbeat_activity
 
 
-@workflows.activity(start_to_close_timeout=timedelta(hours=2), retry_policy_max_attempts=5)
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=decisions.TICKET_TIMEOUT_MINUTES))
 async def run_ticket(
     spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
 ) -> AgentRunResult:

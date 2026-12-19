@@ -4,26 +4,25 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-import mistralai.workflows as workflows
-
 from ..models import CheckRun
+from .heartbeat import heartbeat_activity
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=5))
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def commit_sha(branch: str) -> str:
     from .. import gitio
 
     return await gitio.commit_sha(branch)
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=5))
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def poll_checks(sha: str) -> list[CheckRun]:
     from .. import gitio
 
     return await gitio.check_runs(sha)
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=5))
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def protected_check(base: str, head: str) -> bool:
     from .. import gitio
 

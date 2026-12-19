@@ -10,6 +10,12 @@ MAX_ATTEMPTS = 3
 DEFAULT_CAP_EUR = 2.0
 CI_POLL_SECONDS = 60
 CI_TIMEOUT_MINUTES = 30
+MAX_CONSECUTIVE_INFRA_FAILURES = 5
+INFRA_BACKOFF_BASE_SECONDS = 5
+INFRA_BACKOFF_CAP_SECONDS = 60
+TICKET_TIMEOUT_MINUTES = 60
+HEARTBEAT_INTERVAL_SECONDS: float = 30.0
+HEARTBEAT_TIMEOUT_SECONDS: float = 90.0
 
 
 def check_outcome(state: str) -> str:
@@ -19,6 +25,17 @@ def check_outcome(state: str) -> str:
     if state == "red":
         return "code_failure"
     return "infra"  # pending/missing/timeout: no verdict from CI = infra
+
+
+def infra_backoff_seconds(
+    consecutive_failures: int, base_seconds: int = INFRA_BACKOFF_BASE_SECONDS
+) -> int:
+    if consecutive_failures < 1:
+        raise ValueError("consecutive_failures must be positive")
+    return min(
+        INFRA_BACKOFF_CAP_SECONDS,
+        base_seconds * 2 ** (consecutive_failures - 1),
+    )
 
 
 def required_checks(ticket: Ticket) -> tuple[str, ...]:

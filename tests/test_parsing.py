@@ -83,6 +83,13 @@ class TestParseTickets(unittest.TestCase):
         again = parse_tickets(render_tickets_md("001", tickets))
         self.assertEqual(tickets, again)
 
+    def test_checks_field_without_dash(self) -> None:
+        text = TICKETS_MD.replace(
+            "- blocked_by: [T1]\n", "- blocked_by: [T1]\nchecks: [frontend]\n"
+        )
+        tickets = parse_tickets(text)
+        self.assertEqual(tickets[1].checks, ("frontend",))
+
     def test_optional_checks_roundtrip(self) -> None:
         text = TICKETS_MD.replace(
             "- blocked_by: [T1]\n", "- blocked_by: [T1]\n- checks: [backend, frontend]\n"

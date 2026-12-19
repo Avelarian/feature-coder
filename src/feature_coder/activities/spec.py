@@ -5,14 +5,13 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 
-import mistralai.workflows as workflows
-
 from .. import parsing
 from ..constants import BASE_BRANCH
 from ..models import Spec, Ticket
+from .heartbeat import heartbeat_activity
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=2))
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=2))
 async def load_spec(
     spec_id: str,  # noqa: B008
 ) -> Spec:
@@ -39,13 +38,13 @@ def _suggested_breakdown(body: str) -> list[Ticket]:
     return tickets
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=2))
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=2))
 async def draft_tickets(spec: Spec) -> str:
     tickets = _suggested_breakdown(spec.body)
     return parsing.render_tickets_md(spec.spec_id, tickets)
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=2))
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=2))
 async def read_tickets(
     spec_id: str,
     branch: str,  # noqa: B008
@@ -55,7 +54,7 @@ async def read_tickets(
     return await gitio.read_text(f"specs/{spec_id}/tickets.md", branch)
 
 
-@workflows.activity(start_to_close_timeout=timedelta(minutes=5))
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def write_spec_file(
     spec_id: str,
     branch: str,

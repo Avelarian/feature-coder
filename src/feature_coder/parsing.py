@@ -9,7 +9,7 @@ from .models import Spec, Ticket
 _FRONT_MATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.DOTALL)
 _KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 _TICKET_HEAD_RE = re.compile(r"^##\s+(\S+)\s*:\s*(.+?)\s*$", re.MULTILINE)
-_FIELD_RE = re.compile(r"^\s*-\s*(scope|blocked_by|checks)\s*:\s*(.+?)\s*$", re.MULTILINE)
+_FIELD_RE = re.compile(r"^\s*(?:-\s*)?(scope|blocked_by|checks)\s*:\s*(.+?)\s*$", re.MULTILINE)
 
 
 class ParseError(ValueError):

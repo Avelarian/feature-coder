@@ -4,6 +4,7 @@ from feature_coder.decisions import (
     MAX_ATTEMPTS,
     check_outcome,
     evaluate_checks,
+    infra_backoff_seconds,
     is_capped,
     next_action,
     ready_ticket,
@@ -80,6 +81,14 @@ class TestCheckOutcome(unittest.TestCase):
     def test_pending_missing_timeout_are_infra(self) -> None:
         for state in ("pending", "missing", "timeout"):
             self.assertEqual(check_outcome(state), "infra")
+
+
+class TestInfraBackoff(unittest.TestCase):
+    def test_exponential_backoff_is_capped(self) -> None:
+        self.assertEqual(
+            [infra_backoff_seconds(attempt) for attempt in range(1, 7)],
+            [5, 10, 20, 40, 60, 60],
+        )
 
 
 class TestRequiredChecks(unittest.TestCase):
