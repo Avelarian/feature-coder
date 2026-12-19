@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel
 
 from .constants import BASE_BRANCH, PROTECTED_PATHS, TARGET_REPO
-from .models import AgentRunResult, ChecksResult, Spec, Ticket
+from .models import AgentRunResult, CheckStatus, Spec, Ticket
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 GITHUB_API = "https://api.github.com"
@@ -233,6 +233,70 @@ async def changed_files(base: str, head: str) -> list[str]:
     ]
 
 
+async def commit_sha(branch: str) -> str:
+    """Head SHA of a branch (the ticket branch is pushed by the coder agent)."""
+    if _env_token():
+        ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
+        if ref.status_code >= 400:
+            raise RuntimeError(f"GitHub {ref.status_code}: {ref.text[:300]}")
+        return str(ref.json()["object"]["sha"])
+    script = f"git ls-remote {_repo_url()} refs/heads/{branch} | cut -f1" + "\n"
+    out = await _run_git_script(script)
+    return out.strip().splitlines()[-1]
+
+
+async def check_runs(sha: str) -> CheckStatus:
+    """Poll GitHub check-runs for a commit SHA.
+
+    Returns CheckStatus with state pending|green|red|missing and a log
+    excerpt (failing run output summary) when red.
+    """
+    if _env_token():
+        resp = await _rest(
+            "GET",
+            f"/repos/{TARGET_REPO}/commits/{sha}/check-runs",
+            params={"per_page": 100},
+            headers={"Accept": "application/vnd.github+json"},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
+        runs = resp.json().get("check_runs", [])
+    else:
+        script = (
+            f"SHA={sha}"
+            + "\n"
+            + f"gh api --paginate /repos/{TARGET_REPO}/commits/$SHA/check-runs "
+            + "--jq '.check_runs[] | [.status, .conclusion, .output.summary] | @tsv'"
+            + "\n"
+        )
+        out = await _run_git_script(script)
+        runs = [
+            {
+                "status": p[0],
+                "conclusion": p[1] if len(p) > 1 else None,
+                "output": {"summary": p[2] if len(p) > 2 else ""},
+            }
+            for line in out.splitlines()
+            if line.strip() and "	" in line
+            for p in [line.split("	")]
+        ]
+    if not runs:
+        return CheckStatus(state="missing")
+    if any(r.get("status") != "completed" for r in runs):
+        return CheckStatus(state="pending")
+    if any(r.get("conclusion") not in ("success", "skipped", "neutral") for r in runs):
+        log = next(
+            (
+                r.get("output", {}).get("summary") or ""
+                for r in runs
+                if r.get("conclusion") not in ("success", "skipped", "neutral")
+            ),
+            "",
+        )
+        return CheckStatus(state="red", log=log[:4000])
+    return CheckStatus(state="green")
+
+
 async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
     """True if the latest ticket branch head is an ancestor of spec_branch.
 
@@ -352,48 +416,6 @@ async def run_agent_in_sandbox(
         questions=output.questions,
         cost_eur=_cost_eur(_usage_total_tokens(events)),
     )
-
-
-async def run_slice_checks(branch: str) -> ChecksResult:
-    """Boot Postgres and run fmt/clippy/test in a fresh sandbox on the branch."""
-    from mistralai import agents
-
-    class ChecksOutput(BaseModel):
-        ok: bool
-        log: str
-
-    setup = _clone(branch).replace("/tmp/r", "/workspace/fambank") + (
-        "(command -v pg_ctlcluster >/dev/null 2>&1 && service postgresql start) || true\n"
-        "command -v psql >/dev/null 2>&1 || "
-        "(apt-get update -qq && apt-get install -y -qq postgresql) || true\n"
-        "service postgresql start || true\n"
-    )
-    sandbox = agents.MistralSandbox(
-        network=agents.Network.all(),
-        header_bindings=([agents.GitHubBinding(repos=(TARGET_REPO,))] if not _env_token() else []),
-        setup_script=setup,
-    )
-    verifier = agents.Agent(
-        model=CODER_MODEL,
-        name="slice-checker",
-        instructions=(
-            "You verify a ticket branch already cloned at /workspace/fambank. "
-            "Do NOT explore or read files. Immediately run, in order, from /workspace/fambank: "
-            "1) cargo fmt --all -- --check; "
-            "2) cargo clippy --workspace --all-targets -- -D warnings; "
-            "3) cargo test --workspace (Postgres is already booted if needed). "
-            "Then answer with the ChecksOutput JSON: ok=true only if all three pass, "
-            "log = combined output."
-        ),
-        max_iterations=12,
-        environment=sandbox,
-    )
-    with _agent_model_key():
-        result = await verifier.run("Verify the branch now.", output_type=ChecksOutput)
-    output = getattr(result, "output", None)
-    if output is None or not isinstance(output, ChecksOutput):
-        return ChecksResult(ok=False, log=f"verifier produced no output: {result!r}")
-    return ChecksResult(ok=output.ok, log=output.log)
 
 
 def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str) -> str:

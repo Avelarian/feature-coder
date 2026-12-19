@@ -30,9 +30,11 @@ class AgentRunResult:
 
 
 @dataclass(frozen=True)
-class ChecksResult:
-    ok: bool
-    log: str
+class CheckStatus:
+    """CI check-runs verdict for a commit SHA. state: pending|green|red|missing."""
+
+    state: str
+    log: str = ""
 
 
 @dataclass(frozen=True)

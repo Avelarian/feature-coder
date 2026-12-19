@@ -13,19 +13,20 @@ from typing_extensions import TypedDict
 
 from .. import decisions, parsing
 from ..activities import (
+    commit_sha,
     draft_tickets,
     ensure_branch_activity,
     fast_forward_activity,
     load_spec,
     open_pr_activity,
+    poll_checks,
     protected_check,
     run_ticket,
-    slice_checks,
     ticket_integrated,
     write_spec_file,
 )
 from ..constants import BASE_BRANCH
-from ..models import AgentRunResult, Spec, SpecRunResult, Ticket, TicketResult
+from ..models import AgentRunResult, CheckStatus, Spec, SpecRunResult, Ticket, TicketResult
 
 
 class TicketOutcome(TypedDict):
@@ -121,9 +122,9 @@ class FeatureCoderWorkflow:
             await ensure_branch_activity(spec_branch, branch)
             run: AgentRunResult = await run_ticket(spec, ticket, branch, attempts, fix_report)
             cost += run.cost_eur
-            checks = await slice_checks(branch)
+            check = await self._poll_ci(branch)
             protected_ok = await protected_check(spec_branch, branch)
-            ok = checks.ok and protected_ok
+            ok = check.state == "green" and protected_ok
             if run.questions:
                 await write_spec_file(spec.spec_id, spec_branch, "questions.md", run.questions)
                 await workflows.workflow.wait_condition(lambda: self._answers is not None)
@@ -153,12 +154,38 @@ class FeatureCoderWorkflow:
                         status="blocked",
                         attempts=attempts,
                         commit_sha=run.commit_sha,
-                        report=checks.log + "\n" + run.report,
+                        report=(
+                            f"CI {check.state} "
+                            f"({decisions.check_outcome(check.state)}): {check.log}\n" + run.report
+                        ),
                         cost_eur=cost,
                     ),
                 )
-            fix_report = checks.log + "\n" + run.report
+            if check.state == "red":
+                fix_report = f"CI failed. Failing job log excerpt:\n{check.log}\n" + run.report
+            elif check.state == "timeout":
+                fix_report = (
+                    f"infra: CI checks timed out after {decisions.CI_TIMEOUT_MINUTES}m\n"
+                    + run.report
+                )
+            else:
+                fix_report = run.report
         raise RuntimeError("unreachable")
+
+    async def _poll_ci(self, branch: str) -> CheckStatus:
+        """Poll the pushed branch's CI check-runs with a durable timer."""
+        sha = await commit_sha(branch)
+        deadline = workflows.workflow.now() + timedelta(minutes=decisions.CI_TIMEOUT_MINUTES)
+        check = await poll_checks(sha)
+        while check.state in ("pending", "missing") and workflows.workflow.now() < deadline:
+            await workflows.workflow.sleep(decisions.CI_POLL_SECONDS)
+            check = await poll_checks(sha)
+        if check.state in ("pending", "missing"):
+            return CheckStatus(
+                state="timeout",
+                log=f"no CI verdict within {decisions.CI_TIMEOUT_MINUTES}m (last: {check.state})",
+            )
+        return check
 
     def _pr_body(self, result: SpecRunResult) -> str:
         lines = ["## Summary", f"- Spec `{result.spec_id}`, status: {result.status}", ""]
