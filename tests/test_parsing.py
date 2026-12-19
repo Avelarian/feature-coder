@@ -83,6 +83,16 @@ class TestParseTickets(unittest.TestCase):
         again = parse_tickets(render_tickets_md("001", tickets))
         self.assertEqual(tickets, again)
 
+    def test_optional_checks_roundtrip(self) -> None:
+        text = TICKETS_MD.replace(
+            "- blocked_by: [T1]\n", "- blocked_by: [T1]\n- checks: [backend, frontend]\n"
+        ).replace("- blocked_by: T1, T2\n", "- blocked_by: T1, T2\n- checks: []\n")
+        tickets = parse_tickets(text)
+        self.assertIsNone(tickets[0].checks)
+        self.assertEqual(tickets[1].checks, ("backend", "frontend"))
+        self.assertEqual(tickets[2].checks, ())
+        self.assertEqual(parse_tickets(render_tickets_md("001", tickets)), tickets)
+
     def test_no_sections_raises(self) -> None:
         with self.assertRaises(ParseError):
             parse_tickets('---\nspec_id: "001"\n---\n\n# nothing\n')

@@ -26,7 +26,15 @@ from ..activities import (
     write_spec_file,
 )
 from ..constants import BASE_BRANCH
-from ..models import AgentRunResult, CheckStatus, Spec, SpecRunResult, Ticket, TicketResult
+from ..models import (
+    AgentRunResult,
+    CheckRun,
+    CheckStatus,
+    Spec,
+    SpecRunResult,
+    Ticket,
+    TicketResult,
+)
 
 
 class TicketOutcome(TypedDict):
@@ -122,7 +130,7 @@ class FeatureCoderWorkflow:
             await ensure_branch_activity(spec_branch, branch)
             run: AgentRunResult = await run_ticket(spec, ticket, branch, attempts, fix_report)
             cost += run.cost_eur
-            check = await self._poll_ci(branch)
+            check = await self._poll_ci(branch, decisions.required_checks(ticket))
             protected_ok = await protected_check(spec_branch, branch)
             ok = check.state == "green" and protected_ok
             if run.questions:
@@ -141,7 +149,7 @@ class FeatureCoderWorkflow:
                         status="green",
                         attempts=attempts,
                         commit_sha=run.commit_sha,
-                        report=run.report,
+                        report="\n".join(part for part in (run.report, check.log) if part),
                         cost_eur=cost,
                     ),
                 )
@@ -172,14 +180,16 @@ class FeatureCoderWorkflow:
                 fix_report = run.report
         raise RuntimeError("unreachable")
 
-    async def _poll_ci(self, branch: str) -> CheckStatus:
+    async def _poll_ci(self, branch: str, required: tuple[str, ...]) -> CheckStatus:
         """Poll the pushed branch's CI check-runs with a durable timer."""
         sha = await commit_sha(branch)
         deadline = workflows.workflow.now() + timedelta(minutes=decisions.CI_TIMEOUT_MINUTES)
-        check = await poll_checks(sha)
+        runs: list[CheckRun] = await poll_checks(sha)
+        check = decisions.evaluate_checks(runs, required)
         while check.state in ("pending", "missing") and workflows.workflow.now() < deadline:
             await workflows.workflow.sleep(decisions.CI_POLL_SECONDS)
-            check = await poll_checks(sha)
+            runs = await poll_checks(sha)
+            check = decisions.evaluate_checks(runs, required)
         if check.state in ("pending", "missing"):
             return CheckStatus(
                 state="timeout",

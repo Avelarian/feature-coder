@@ -3,17 +3,19 @@ import unittest
 from feature_coder.decisions import (
     MAX_ATTEMPTS,
     check_outcome,
+    evaluate_checks,
     is_capped,
     next_action,
     ready_ticket,
     remaining,
+    required_checks,
     validate_no_cycles,
 )
-from feature_coder.models import Ticket
+from feature_coder.models import CheckRun, Ticket
 
 
-def t(tid: str, deps: tuple[str, ...] = ()) -> Ticket:
-    return Ticket(id=tid, title=tid, scope="s", blocked_by=deps)
+def t(tid: str, deps: tuple[str, ...] = (), checks: tuple[str, ...] | None = None) -> Ticket:
+    return Ticket(id=tid, title=tid, scope="s", blocked_by=deps, checks=checks)
 
 
 class TestCap(unittest.TestCase):
@@ -78,3 +80,62 @@ class TestCheckOutcome(unittest.TestCase):
     def test_pending_missing_timeout_are_infra(self) -> None:
         for state in ("pending", "missing", "timeout"):
             self.assertEqual(check_outcome(state), "infra")
+
+
+class TestRequiredChecks(unittest.TestCase):
+    def test_defaults_by_ticket_number(self) -> None:
+        self.assertEqual(required_checks(t("T1")), ("backend",))
+        self.assertEqual(required_checks(t("T5")), ("backend",))
+        self.assertEqual(required_checks(t("T6")), ("backend", "frontend"))
+        self.assertEqual(required_checks(t("T7")), ("backend", "frontend"))
+
+    def test_explicit_checks_override_defaults(self) -> None:
+        self.assertEqual(required_checks(t("T1", checks=("frontend",))), ("frontend",))
+        self.assertEqual(required_checks(t("T6", checks=())), ())
+
+    def test_non_required_red_is_reported_and_ignored(self) -> None:
+        runs = [
+            CheckRun(name="backend", status="completed", conclusion="success", id=1),
+            CheckRun(
+                name="frontend",
+                status="completed",
+                conclusion="failure",
+                log="frontend failed",
+                id=2,
+            ),
+        ]
+        result = evaluate_checks(runs, ("backend",))
+        self.assertEqual(result.state, "green")
+        self.assertIn("frontend", result.log)
+        self.assertIn("ignored", result.log)
+
+    def test_required_red_is_code_failure(self) -> None:
+        runs = [
+            CheckRun(name="backend", status="completed", conclusion="success", id=1),
+            CheckRun(name="frontend", status="completed", conclusion="failure", id=2),
+        ]
+        self.assertEqual(evaluate_checks(runs, ("backend", "frontend")).state, "red")
+
+    def test_missing_and_pending_required_checks_are_infra(self) -> None:
+        pending = [CheckRun(name="backend", status="in_progress", id=1)]
+        self.assertEqual(evaluate_checks(pending, ("backend",)).state, "pending")
+        self.assertEqual(evaluate_checks([], ("backend",)).state, "missing")
+
+    def test_latest_run_per_name_decides(self) -> None:
+        runs = [
+            CheckRun(
+                name="backend",
+                status="completed",
+                conclusion="failure",
+                id=1,
+                started_at="2026-01-01T00:00:00Z",
+            ),
+            CheckRun(
+                name="backend",
+                status="completed",
+                conclusion="success",
+                id=2,
+                started_at="2026-01-01T00:01:00Z",
+            ),
+        ]
+        self.assertEqual(evaluate_checks(runs, ("backend",)).state, "green")

@@ -17,7 +17,7 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
-from feature_coder.models import AgentRunResult, CheckStatus, Spec, SpecRunResult, Ticket
+from feature_coder.models import AgentRunResult, CheckRun, Spec, SpecRunResult, Ticket
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 SPEC = Spec(spec_id="001", title="Family bank core", status="draft", body="Body with breakdown")
@@ -94,9 +94,11 @@ class FakeBackend:
         integrated: set[str] | None = None,
         tickets_md: str = TICKETS_MD,
         check_plan: list[str] | None = None,
+        runs_plan: list[list[CheckRun]] | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
+        self.runs_plan = runs_plan
         self.questions = questions
         self.cost = cost
         self.integrated = integrated or set()
@@ -164,16 +166,41 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         return f"sha-{branch}"
 
     @act
-    async def poll_checks(sha: str) -> CheckStatus:
-        state = (
-            backend.check_plan[backend._poll_idx]
-            if backend._poll_idx < len(backend.check_plan)
-            else backend.check_plan[-1]
-        )
+    async def poll_checks(sha: str) -> list[CheckRun]:
+        index = backend._poll_idx
         backend._poll_idx += 1
+        if backend.runs_plan is not None:
+            runs = backend.runs_plan[
+                index if index < len(backend.runs_plan) else len(backend.runs_plan) - 1
+            ]
+            backend.calls.append("poll_checks:custom")
+            return runs
+        state = (
+            backend.check_plan[index] if index < len(backend.check_plan) else backend.check_plan[-1]
+        )
         backend.calls.append(f"poll_checks:{state}")
-        log = "failing job log excerpt" if state == "red" else ""
-        return CheckStatus(state=state, log=log)
+        if state == "missing":
+            return []
+        completed = state in ("green", "red")
+        conclusion = "success" if state == "green" else "failure" if state == "red" else ""
+        runs = [
+            CheckRun(
+                name="backend",
+                status="completed" if completed else "in_progress",
+                conclusion=conclusion,
+                log="failing job log excerpt" if state == "red" else "",
+                id=index + 1,
+                started_at=str(index + 1),
+            ),
+            CheckRun(
+                name="frontend",
+                status="completed" if completed else "in_progress",
+                conclusion="success" if state == "red" else conclusion,
+                id=index + 1001,
+                started_at=str(index + 1),
+            ),
+        ]
+        return runs
 
     @act
     async def protected_check(base: str, head: str) -> bool:
@@ -277,6 +304,29 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(t.status == "green" and t.attempts == 1 for t in result.tickets))
         self.assertTrue(result.pr_url.startswith("https://"))
         self.assertIn("open_pr:spec/001", backend.calls)
+
+    async def test_red_non_required_check_is_reported_and_ignored(self) -> None:
+        backend = FakeBackend(
+            runs_plan=[
+                [
+                    CheckRun(name="backend", status="completed", conclusion="success", id=1),
+                    CheckRun(
+                        name="frontend",
+                        status="completed",
+                        conclusion="failure",
+                        log="frontend failed",
+                        id=2,
+                    ),
+                ]
+            ]
+        )
+        result = await self._run_workflow(
+            backend, "wf-ignored-check", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertTrue(all(t.attempts == 1 for t in result.tickets))
+        self.assertIn("frontend", result.tickets[0].report)
+        self.assertIn("ignored", result.tickets[0].report)
 
     async def test_fail_fix_then_green(self) -> None:
         backend = FakeBackend(check_plan=["red", "red", "green"])

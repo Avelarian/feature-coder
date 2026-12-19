@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import mistralai.workflows as workflows
 
-from ..models import CheckStatus
+from ..models import CheckRun
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=5))
@@ -17,7 +17,7 @@ async def commit_sha(branch: str) -> str:
 
 
 @workflows.activity(start_to_close_timeout=timedelta(minutes=5))
-async def poll_checks(sha: str) -> CheckStatus:
+async def poll_checks(sha: str) -> list[CheckRun]:
     from .. import gitio
 
     return await gitio.check_runs(sha)
