@@ -44,6 +44,12 @@ idempotency, PR path tested). The live run stalled on sandbox-infra flakiness
 during T3 verification, not on chain logic. No PR on fambank yet because T4-T7
 never started in the live run.
 
+## Correction
+
+The earlier claim that T3 was merged to `spec/001` was incorrect. At remote head
+`9dcd257`, `spec/001` contains T1/T2 only; T3 exists at `772bfd0` on
+`ticket/001-T3-a1` (fambank PR #4), not in `spec/001`.
+
 ## Next (milestone 2+ candidates)
 
 - Parallel tickets with disjoint scopes; readiness check; verify phase + AI review.
