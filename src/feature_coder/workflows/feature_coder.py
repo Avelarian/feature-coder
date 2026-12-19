@@ -1,12 +1,14 @@
 """The feature-coder workflow: spec in, PR out.
 
 Deterministic orchestration: every side effect is an activity; decisions come
-from decisions.py (pure). Signals: `tickets_approved` and `answers`.
+from decisions.py (pure). Signals: `tickets_approved`, `answers`, and `resume`.
 """
 
 from __future__ import annotations
 
-from datetime import timedelta
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+from typing import Any, TypeVar
 
 import mistralai.workflows as workflows
 from typing_extensions import TypedDict
@@ -26,7 +28,18 @@ from ..activities import (
     write_spec_file,
 )
 from ..constants import BASE_BRANCH
-from ..models import AgentRunResult, CheckStatus, Spec, SpecRunResult, Ticket, TicketResult
+from ..errors import is_infra_error
+from ..models import (
+    AgentRunResult,
+    CheckRun,
+    CheckStatus,
+    Spec,
+    SpecRunResult,
+    Ticket,
+    TicketResult,
+)
+
+T = TypeVar("T")
 
 
 class TicketOutcome(TypedDict):
@@ -40,6 +53,12 @@ class FeatureCoderWorkflow:
     def __init__(self) -> None:
         self._tickets_approved = False
         self._answers: str | None = None
+        self._resume_requested = False
+        self._status = "running"
+        self._infra_backoff_base_seconds = decisions.INFRA_BACKOFF_BASE_SECONDS
+        self._consecutive_infra = 0
+        self._ticket_deadline: datetime | None = None
+        self._infra_notes: list[str] = []
 
     @workflows.workflow.signal(name="tickets_approved")
     async def on_tickets_approved(self) -> None:
@@ -49,24 +68,39 @@ class FeatureCoderWorkflow:
     async def on_answers(self, answers: str) -> None:
         self._answers = answers
 
-    @workflows.workflow.entrypoint
-    async def run(self, spec_id: str, cap_eur: float = decisions.DEFAULT_CAP_EUR) -> SpecRunResult:
-        result = SpecRunResult(spec_id=spec_id, status="completed")
-        spec = await load_spec(spec_id)
-        spec_branch = f"spec/{spec_id}"
-        await ensure_branch_activity(BASE_BRANCH, spec_branch)
+    @workflows.workflow.signal(name="resume")
+    async def on_resume(self) -> None:
+        self._resume_requested = True
 
-        tickets_md = await draft_tickets(spec)
-        await write_spec_file(spec_id, spec_branch, "tickets.md", tickets_md)
+    @workflows.workflow.query(name="get_status")
+    def get_status(self) -> str:
+        return self._status
+
+    @workflows.workflow.entrypoint
+    async def run(
+        self,
+        spec_id: str,
+        cap_eur: float = decisions.DEFAULT_CAP_EUR,
+        infra_backoff_base_seconds: int = decisions.INFRA_BACKOFF_BASE_SECONDS,
+    ) -> SpecRunResult:
+        result = SpecRunResult(spec_id=spec_id, status="completed")
+        self._status = "running"
+        self._infra_backoff_base_seconds = infra_backoff_base_seconds
+        spec = await self._call(load_spec, spec_id)
+        spec_branch = f"spec/{spec_id}"
+        await self._call(ensure_branch_activity, BASE_BRANCH, spec_branch)
+
+        tickets_md = await self._call(draft_tickets, spec)
+        await self._call(write_spec_file, spec.spec_id, spec_branch, "tickets.md", tickets_md)
         await workflows.workflow.wait_condition(lambda: self._tickets_approved)
 
         tickets = parsing.parse_tickets(tickets_md)
         decisions.validate_no_cycles(tickets)
 
         done: set[str] = set()
-        for t in tickets:
-            if await ticket_integrated(spec_branch, spec_id, t.id):
-                done.add(t.id)
+        for candidate in tickets:
+            if await self._call(ticket_integrated, spec_branch, spec.spec_id, candidate.id):
+                done.add(candidate.id)
         spent = 0.0
         while result.status == "completed":
             if decisions.is_capped(spent, cap_eur):
@@ -88,8 +122,12 @@ class FeatureCoderWorkflow:
         if result.status == "completed":
             title = f"[{spec_id}] {spec.title}"
             body = self._pr_body(result)
-            result.pr_url = await open_pr_activity(spec_branch, BASE_BRANCH, title, body)
+            result.pr_url = await self._call(
+                open_pr_activity, spec_branch, BASE_BRANCH, title, body
+            )
         result.total_cost_eur = spent
+        self._status = result.status
+        self._ticket_deadline = None
         return result
 
     async def _run_ticket(
@@ -100,11 +138,16 @@ class FeatureCoderWorkflow:
         cap_eur: float,
         spent_so_far: float,
     ) -> TicketOutcome:
+        self._ticket_deadline = workflows.workflow.now() + timedelta(
+            minutes=decisions.TICKET_TIMEOUT_MINUTES
+        )
+        self._infra_notes = []
         attempts = 0
         fix_report = ""
         cost = 0.0
         while attempts < decisions.MAX_ATTEMPTS:
             if decisions.is_capped(spent_so_far + cost, cap_eur):
+                self._ticket_deadline = None
                 return TicketOutcome(
                     status="capped",
                     cost=cost,
@@ -117,22 +160,32 @@ class FeatureCoderWorkflow:
                         cost_eur=cost,
                     ),
                 )
-            attempts += 1
-            branch = f"ticket/{spec.spec_id}-{ticket.id}-a{attempts}"
-            await ensure_branch_activity(spec_branch, branch)
-            run: AgentRunResult = await run_ticket(spec, ticket, branch, attempts, fix_report)
+            attempt = attempts + 1
+            branch = f"ticket/{spec.spec_id}-{ticket.id}-a{attempt}"
+            await self._call(ensure_branch_activity, spec_branch, branch)
+            run: AgentRunResult = await self._call(
+                run_ticket, spec, ticket, branch, attempt, fix_report
+            )
+            attempts = attempt
             cost += run.cost_eur
-            check = await self._poll_ci(branch)
-            protected_ok = await protected_check(spec_branch, branch)
+            check = await self._poll_ci(branch, decisions.required_checks(ticket))
+            protected_ok = await self._call(protected_check, spec_branch, branch)
             ok = check.state == "green" and protected_ok
             if run.questions:
-                await write_spec_file(spec.spec_id, spec_branch, "questions.md", run.questions)
+                await self._call(
+                    write_spec_file,
+                    spec.spec_id,
+                    spec_branch,
+                    "questions.md",
+                    run.questions,
+                )
                 await workflows.workflow.wait_condition(lambda: self._answers is not None)
                 fix_report += f"\nHuman answers:\n{self._answers}"
                 self._answers = None
             action = decisions.next_action(ok, attempts)
             if action == "next":
-                await fast_forward_activity(spec_branch, branch)
+                await self._call(fast_forward_activity, spec_branch, branch)
+                self._ticket_deadline = None
                 return TicketOutcome(
                     status="green",
                     cost=cost,
@@ -141,11 +194,12 @@ class FeatureCoderWorkflow:
                         status="green",
                         attempts=attempts,
                         commit_sha=run.commit_sha,
-                        report=run.report,
+                        report=self._report(run.report, check.log),
                         cost_eur=cost,
                     ),
                 )
             if action == "blocked":
+                self._ticket_deadline = None
                 return TicketOutcome(
                     status="blocked",
                     cost=cost,
@@ -154,44 +208,102 @@ class FeatureCoderWorkflow:
                         status="blocked",
                         attempts=attempts,
                         commit_sha=run.commit_sha,
-                        report=(
+                        report=self._report(
                             f"CI {check.state} "
-                            f"({decisions.check_outcome(check.state)}): {check.log}\n" + run.report
+                            f"({decisions.check_outcome(check.state)}): {check.log}",
+                            run.report,
                         ),
                         cost_eur=cost,
                     ),
                 )
             if check.state == "red":
                 fix_report = f"CI failed. Failing job log excerpt:\n{check.log}\n" + run.report
-            elif check.state == "timeout":
-                fix_report = (
-                    f"infra: CI checks timed out after {decisions.CI_TIMEOUT_MINUTES}m\n"
-                    + run.report
-                )
             else:
                 fix_report = run.report
         raise RuntimeError("unreachable")
 
-    async def _poll_ci(self, branch: str) -> CheckStatus:
-        """Poll the pushed branch's CI check-runs with a durable timer."""
-        sha = await commit_sha(branch)
-        deadline = workflows.workflow.now() + timedelta(minutes=decisions.CI_TIMEOUT_MINUTES)
-        check = await poll_checks(sha)
-        while check.state in ("pending", "missing") and workflows.workflow.now() < deadline:
-            await workflows.workflow.sleep(decisions.CI_POLL_SECONDS)
-            check = await poll_checks(sha)
-        if check.state in ("pending", "missing"):
-            return CheckStatus(
-                state="timeout",
-                log=f"no CI verdict within {decisions.CI_TIMEOUT_MINUTES}m (last: {check.state})",
+    async def _poll_ci(self, branch: str, required: tuple[str, ...]) -> CheckStatus:
+        sha = await self._call(commit_sha, branch)
+
+        def infra_reason(runs: list[CheckRun]) -> str | None:
+            check = decisions.evaluate_checks(runs, required)
+            if check.state in ("pending", "missing"):
+                return f"infra: CI {check.state}: {check.log}"
+            return None
+
+        runs = await self._call(
+            poll_checks,
+            sha,
+            timeout=timedelta(minutes=decisions.CI_TIMEOUT_MINUTES),
+            infra_result=infra_reason,
+        )
+        return decisions.evaluate_checks(runs, required)
+
+    async def _call(  # noqa: UP047
+        self,
+        activity: Callable[..., Awaitable[T]],
+        *args: Any,
+        timeout: timedelta | None = None,
+        infra_result: Callable[[T], str | None] | None = None,
+    ) -> T:
+        deadline = workflows.workflow.now() + timeout if timeout is not None else None
+        while True:
+            now = workflows.workflow.now()
+            if self._ticket_deadline is not None and now >= self._ticket_deadline:
+                await self._record_infra("per-ticket timeout", force_pause=True)
+                now = workflows.workflow.now()
+            if deadline is not None and now >= deadline:
+                await self._record_infra("CI timeout")
+                assert timeout is not None
+                deadline = workflows.workflow.now() + timeout
+            try:
+                result = await activity(*args)
+            except Exception as error:
+                if not is_infra_error(error):
+                    raise
+                await self._record_infra(str(error))
+                continue
+            reason = infra_result(result) if infra_result is not None else None
+            if reason is None:
+                self._consecutive_infra = 0
+                return result
+            await self._record_infra(reason)
+
+    async def _record_infra(self, reason: str, force_pause: bool = False) -> None:
+        self._consecutive_infra += 1
+        self._infra_notes.append(reason[:1000])
+        self._infra_notes = self._infra_notes[-10:]
+        if force_pause or self._consecutive_infra >= decisions.MAX_CONSECUTIVE_INFRA_FAILURES:
+            await self._pause_infra(reason)
+            return
+        await workflows.workflow.sleep(
+            decisions.infra_backoff_seconds(
+                self._consecutive_infra, self._infra_backoff_base_seconds
             )
-        return check
+        )
+
+    async def _pause_infra(self, reason: str) -> None:
+        self._status = "infra_unavailable"
+        self._infra_notes.append(f"paused: {reason}"[:1000])
+        await workflows.workflow.wait_condition(lambda: self._resume_requested)
+        self._resume_requested = False
+        self._consecutive_infra = 0
+        self._ticket_deadline = workflows.workflow.now() + timedelta(
+            minutes=decisions.TICKET_TIMEOUT_MINUTES
+        )
+        self._status = "running"
+
+    def _report(self, *parts: str) -> str:
+        notes = "\n".join(self._infra_notes)
+        return "\n".join(part for part in (*parts, notes) if part)
 
     def _pr_body(self, result: SpecRunResult) -> str:
         lines = ["## Summary", f"- Spec `{result.spec_id}`, status: {result.status}", ""]
         lines.append("## Tickets")
-        for t in result.tickets:
-            lines.append(f"- {t.ticket_id}: {t.status} after {t.attempts} attempt(s)")
+        for ticket in result.tickets:
+            lines.append(
+                f"- {ticket.ticket_id}: {ticket.status} after {ticket.attempts} attempt(s)"
+            )
         lines.append("")
         lines.append(f"Total cost: EUR {result.total_cost_eur:.4f}")
         return "\n".join(lines)

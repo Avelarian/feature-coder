@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
-from .models import Ticket
+from collections.abc import Sequence
+
+from .models import CheckRun, CheckStatus, Ticket
 
 MAX_ATTEMPTS = 3
 DEFAULT_CAP_EUR = 2.0
 CI_POLL_SECONDS = 60
 CI_TIMEOUT_MINUTES = 30
+MAX_CONSECUTIVE_INFRA_FAILURES = 5
+INFRA_BACKOFF_BASE_SECONDS = 5
+INFRA_BACKOFF_CAP_SECONDS = 60
+TICKET_TIMEOUT_MINUTES = 60
+HEARTBEAT_INTERVAL_SECONDS: float = 30.0
+HEARTBEAT_TIMEOUT_SECONDS: float = 90.0
 
 
 def check_outcome(state: str) -> str:
@@ -17,6 +25,62 @@ def check_outcome(state: str) -> str:
     if state == "red":
         return "code_failure"
     return "infra"  # pending/missing/timeout: no verdict from CI = infra
+
+
+def infra_backoff_seconds(
+    consecutive_failures: int, base_seconds: int = INFRA_BACKOFF_BASE_SECONDS
+) -> int:
+    if consecutive_failures < 1:
+        raise ValueError("consecutive_failures must be positive")
+    return min(
+        INFRA_BACKOFF_CAP_SECONDS,
+        base_seconds * 2 ** (consecutive_failures - 1),
+    )
+
+
+def required_checks(ticket: Ticket) -> tuple[str, ...]:
+    if ticket.checks is not None:
+        return ticket.checks
+    suffix = ticket.id.removeprefix("T")
+    if suffix.isdigit() and int(suffix) >= 6:
+        return ("backend", "frontend")
+    return ("backend",)
+
+
+def evaluate_checks(runs: Sequence[CheckRun], required: tuple[str, ...]) -> CheckStatus:
+    latest: dict[str, CheckRun] = {}
+    for run in runs:
+        current = latest.get(run.name)
+        if current is None or (run.started_at, run.id) > (current.started_at, current.id):
+            latest[run.name] = run
+
+    missing = [name for name in required if name not in latest]
+    if missing:
+        return CheckStatus(state="missing", log=f"missing required checks: {', '.join(missing)}")
+
+    selected = [latest[name] for name in required]
+    pending = [run.name for run in selected if run.status != "completed"]
+    if pending:
+        return CheckStatus(state="pending", log=f"pending required checks: {', '.join(pending)}")
+
+    successful = {"success", "skipped", "neutral"}
+    failed = [run for run in selected if run.conclusion not in successful]
+    ignored = [
+        run
+        for name, run in latest.items()
+        if name not in required and run.status == "completed" and run.conclusion not in successful
+    ]
+    lines = [
+        f"required check {run.name}: {run.conclusion or 'unknown'}\n{run.log}".rstrip()
+        for run in failed
+    ]
+    for run in ignored:
+        message = f"non-required check {run.name}: {run.conclusion or 'unknown'} (ignored)"
+        lines.append(f"{message}\n{run.log}".rstrip())
+    return CheckStatus(
+        state="red" if failed else "green",
+        log="\n".join(lines)[:4000],
+    )
 
 
 def is_capped(spent_eur: float, cap_eur: float) -> bool:

@@ -17,7 +17,8 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
-from feature_coder.models import AgentRunResult, CheckStatus, Spec, SpecRunResult, Ticket
+from feature_coder.errors import InfraError
+from feature_coder.models import AgentRunResult, CheckRun, Spec, SpecRunResult, Ticket
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 SPEC = Spec(spec_id="001", title="Family bank core", status="draft", body="Body with breakdown")
@@ -94,9 +95,13 @@ class FakeBackend:
         integrated: set[str] | None = None,
         tickets_md: str = TICKETS_MD,
         check_plan: list[str] | None = None,
+        runs_plan: list[list[CheckRun]] | None = None,
+        run_infra_plan: list[Exception] | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
+        self.runs_plan = runs_plan
+        self.run_infra_plan = list(run_infra_plan or [])
         self.questions = questions
         self.cost = cost
         self.integrated = integrated or set()
@@ -106,6 +111,8 @@ class FakeBackend:
         self.written: dict[str, str] = {}
         self._check_idx = 0
         self._poll_idx = 0
+        self._run_infra_idx = 0
+        self.infra_failed = asyncio.Event()
 
     def next_check(self) -> bool:
         if self._check_idx < len(self.checks_plan):
@@ -151,6 +158,12 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
     ) -> AgentRunResult:
         backend.calls.append(f"run_ticket:{ticket.id}:a{attempt}")
+        if backend._run_infra_idx < len(backend.run_infra_plan):
+            error = backend.run_infra_plan[backend._run_infra_idx]
+            backend._run_infra_idx += 1
+            if backend._run_infra_idx == len(backend.run_infra_plan):
+                backend.infra_failed.set()
+            raise error
         return AgentRunResult(
             commit_sha=f"sha-{ticket.id}-a{attempt}",
             report="did the thing",
@@ -164,16 +177,41 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         return f"sha-{branch}"
 
     @act
-    async def poll_checks(sha: str) -> CheckStatus:
-        state = (
-            backend.check_plan[backend._poll_idx]
-            if backend._poll_idx < len(backend.check_plan)
-            else backend.check_plan[-1]
-        )
+    async def poll_checks(sha: str) -> list[CheckRun]:
+        index = backend._poll_idx
         backend._poll_idx += 1
+        if backend.runs_plan is not None:
+            runs = backend.runs_plan[
+                index if index < len(backend.runs_plan) else len(backend.runs_plan) - 1
+            ]
+            backend.calls.append("poll_checks:custom")
+            return runs
+        state = (
+            backend.check_plan[index] if index < len(backend.check_plan) else backend.check_plan[-1]
+        )
         backend.calls.append(f"poll_checks:{state}")
-        log = "failing job log excerpt" if state == "red" else ""
-        return CheckStatus(state=state, log=log)
+        if state == "missing":
+            return []
+        completed = state in ("green", "red")
+        conclusion = "success" if state == "green" else "failure" if state == "red" else ""
+        runs = [
+            CheckRun(
+                name="backend",
+                status="completed" if completed else "in_progress",
+                conclusion=conclusion,
+                log="failing job log excerpt" if state == "red" else "",
+                id=index + 1,
+                started_at=str(index + 1),
+            ),
+            CheckRun(
+                name="frontend",
+                status="completed" if completed else "in_progress",
+                conclusion="success" if state == "red" else conclusion,
+                id=index + 1001,
+                started_at=str(index + 1),
+            ),
+        ]
+        return runs
 
     @act
     async def protected_check(base: str, head: str) -> bool:
@@ -217,6 +255,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         backend: FakeBackend,
         workflow_id: str,
         cap_eur: float = 2.0,
+        infra_backoff_base_seconds: int | None = None,
         signal_after_start: Any = None,
     ) -> SpecRunResult:
         env = await WorkflowEnvironment.start_time_skipping()
@@ -235,9 +274,12 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                         workflow_runner=runner,
                     ):
                         wf_cls: Any = prepared[0]
+                        input_data: dict[str, Any] = {"spec_id": "001", "cap_eur": cap_eur}
+                        if infra_backoff_base_seconds is not None:
+                            input_data["infra_backoff_base_seconds"] = infra_backoff_base_seconds
                         handle: Any = await client.start_workflow(
                             wf_cls,
-                            {"spec_id": "001", "cap_eur": cap_eur},
+                            input_data,
                             id=workflow_id,
                             task_queue=TASK_QUEUE,
                         )
@@ -277,6 +319,72 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(t.status == "green" and t.attempts == 1 for t in result.tickets))
         self.assertTrue(result.pr_url.startswith("https://"))
         self.assertIn("open_pr:spec/001", backend.calls)
+
+    async def test_red_non_required_check_is_reported_and_ignored(self) -> None:
+        backend = FakeBackend(
+            runs_plan=[
+                [
+                    CheckRun(name="backend", status="completed", conclusion="success", id=1),
+                    CheckRun(
+                        name="frontend",
+                        status="completed",
+                        conclusion="failure",
+                        log="frontend failed",
+                        id=2,
+                    ),
+                ]
+            ]
+        )
+        result = await self._run_workflow(
+            backend, "wf-ignored-check", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertTrue(all(t.attempts == 1 for t in result.tickets))
+        self.assertIn("frontend", result.tickets[0].report)
+        self.assertIn("ignored", result.tickets[0].report)
+
+    async def test_infra_failure_then_recovery_preserves_attempt(self) -> None:
+        backend = FakeBackend(
+            run_infra_plan=[
+                RuntimeError("GitHub 503: unavailable"),
+                RuntimeError("SandboxProxyInitialSetupError: Koyeb 500"),
+                RuntimeError("sandbox 500: unavailable"),
+            ]
+        )
+        result = await self._run_workflow(
+            backend, "wf-infra-recovery", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.tickets[0].attempts, 1)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 4)
+        self.assertNotIn("run_ticket:T1:a2", backend.calls)
+
+    async def test_five_infra_failures_pause_then_resume(self) -> None:
+        backend = FakeBackend(run_infra_plan=[InfraError("infra: sandbox 500") for _ in range(5)])
+        statuses: list[str] = []
+
+        async def signals(handle: Any) -> None:
+            await handle.signal("tickets_approved")
+            await asyncio.wait_for(backend.infra_failed.wait(), timeout=10)
+            for _ in range(20):
+                status = await handle.query("get_status")
+                statuses.append(status)
+                if status == "infra_unavailable":
+                    break
+                await asyncio.sleep(0.05)
+            await handle.signal("resume")
+
+        result = await self._run_workflow(
+            backend,
+            "wf-infra-resume",
+            infra_backoff_base_seconds=0,
+            signal_after_start=signals,
+        )
+        self.assertIn("infra_unavailable", statuses)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.tickets[0].attempts, 1)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 6)
+        self.assertNotIn("run_ticket:T1:a2", backend.calls)
 
     async def test_fail_fix_then_green(self) -> None:
         backend = FakeBackend(check_plan=["red", "red", "green"])
@@ -331,22 +439,43 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(c.split(":")[1] for c in model_calls), ["T4", "T5", "T6", "T7"])
         self.assertEqual([t.ticket_id for t in result.tickets], ["T4", "T5", "T6", "T7"])
 
-    async def test_ci_timeout_is_infra(self) -> None:
-        backend = FakeBackend(check_plan=["pending"])
+    async def test_frontend_is_required_from_t6(self) -> None:
+        backend = FakeBackend(
+            integrated={"T1", "T2", "T3", "T4", "T5"},
+            tickets_md=TICKETS_MD_7,
+            runs_plan=[
+                [
+                    CheckRun(name="backend", status="completed", conclusion="success", id=1),
+                    CheckRun(name="frontend", status="completed", conclusion="failure", id=2),
+                ]
+            ],
+        )
         result = await self._run_workflow(
-            backend, "wf-cito", signal_after_start=lambda h: h.signal("tickets_approved")
+            backend, "wf-t6-frontend", signal_after_start=lambda h: h.signal("tickets_approved")
         )
         self.assertEqual(result.status, "blocked")
-        self.assertIn("infra", result.tickets[0].report.lower())
-        self.assertIn("timeout", result.tickets[0].report.lower())
+        self.assertEqual(result.tickets[0].ticket_id, "T6")
+        self.assertEqual(result.tickets[0].attempts, 3)
 
-    async def test_check_runs_missing_then_timeout(self) -> None:
-        backend = FakeBackend(check_plan=["missing"])
+    async def test_ci_pending_recovers_without_using_attempt(self) -> None:
+        backend = FakeBackend(check_plan=["pending", "green"])
         result = await self._run_workflow(
-            backend, "wf-missing", signal_after_start=lambda h: h.signal("tickets_approved")
+            backend, "wf-ci-recovery", signal_after_start=lambda h: h.signal("tickets_approved")
         )
-        self.assertEqual(result.status, "blocked")
-        self.assertIn("timeout", result.tickets[0].report.lower())
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.tickets[0].attempts, 1)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 1)
+
+    async def test_ci_missing_recovers_without_using_attempt(self) -> None:
+        backend = FakeBackend(check_plan=["missing", "green"])
+        result = await self._run_workflow(
+            backend,
+            "wf-missing-recovery",
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.tickets[0].attempts, 1)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 1)
 
     async def test_open_pr_idempotent_across_runs(self) -> None:
         backend = FakeBackend()

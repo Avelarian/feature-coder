@@ -23,8 +23,21 @@ managed workflow in Mistral Studio and trigger:
 POST /v1/workflows/feature_coder/execute {"spec_id": "001", "cap_eur": 2.0}
 ```
 
-Signals: `tickets_approved` (after tickets.md is drafted) and `answers`
-(payload: string) when the run pauses on `specs/<id>/questions.md`.
+Signals: `tickets_approved` (after tickets.md is drafted), `answers`
+(payload: string) when the run pauses on `specs/<id>/questions.md`, and `resume`
+after `infra_unavailable`. The `get_status` query returns the current status.
+
+## Ticket checks and infrastructure
+
+- Tickets accept an optional `- checks: [backend, frontend]` field. Defaults are
+  backend for T1–T5 and backend + frontend from T6; explicit values override them.
+  Only required checks decide the verdict; other red checks are reported as ignored.
+- Sandbox, GitHub 5xx, and CI infrastructure failures use durable exponential
+  backoff (5s base, doubling to a 60s cap) without consuming code attempts. The
+  optional `infra_backoff_base_seconds` workflow input overrides the base.
+- Five consecutive infra failures pause with `infra_unavailable` until `resume`.
+  Tickets have a 60-minute deadline; long activities heartbeat every 30s with a
+  90s heartbeat timeout.
 
 ## Layout
 

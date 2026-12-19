@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel
 
 from .constants import BASE_BRANCH, PROTECTED_PATHS, TARGET_REPO
-from .models import AgentRunResult, CheckStatus, Spec, Ticket
+from .models import AgentRunResult, CheckRun, Spec, Ticket
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 GITHUB_API = "https://api.github.com"
@@ -245,12 +245,19 @@ async def commit_sha(branch: str) -> str:
     return out.strip().splitlines()[-1]
 
 
-async def check_runs(sha: str) -> CheckStatus:
-    """Poll GitHub check-runs for a commit SHA.
+def _check_run(raw: dict[str, Any]) -> CheckRun:
+    output = raw.get("output") or {}
+    return CheckRun(
+        id=int(raw.get("id") or 0),
+        name=str(raw.get("name") or ""),
+        status=str(raw.get("status") or ""),
+        conclusion=str(raw.get("conclusion") or ""),
+        log=str(output.get("summary") or ""),
+        started_at=str(raw.get("started_at") or ""),
+    )
 
-    Returns CheckStatus with state pending|green|red|missing and a log
-    excerpt (failing run output summary) when red.
-    """
+
+async def check_runs(sha: str) -> list[CheckRun]:
     if _env_token():
         resp = await _rest(
             "GET",
@@ -260,41 +267,35 @@ async def check_runs(sha: str) -> CheckStatus:
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
-        runs = resp.json().get("check_runs", [])
-    else:
-        script = (
-            f"SHA={sha}"
-            + "\n"
-            + f"gh api --paginate /repos/{TARGET_REPO}/commits/$SHA/check-runs "
-            + "--jq '.check_runs[] | [.status, .conclusion, .output.summary] | @tsv'"
-            + "\n"
+        return [_check_run(raw) for raw in resp.json().get("check_runs", [])]
+
+    script = (
+        f"SHA={sha}"
+        + "\n"
+        + f"gh api --paginate /repos/{TARGET_REPO}/commits/$SHA/check-runs "
+        + '--jq \'.check_runs[] | [.id, .name, .status, .conclusion // "", '
+        + '.started_at // "", .output.summary // ""] | @tsv\''
+        + "\n"
+    )
+    out = await _run_git_script(script)
+    runs: list[CheckRun] = []
+    for line in out.splitlines():
+        if not line.strip() or "\t" not in line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        runs.append(
+            CheckRun(
+                id=int(parts[0]),
+                name=parts[1],
+                status=parts[2],
+                conclusion=parts[3],
+                started_at=parts[4],
+                log=parts[5],
+            )
         )
-        out = await _run_git_script(script)
-        runs = [
-            {
-                "status": p[0],
-                "conclusion": p[1] if len(p) > 1 else None,
-                "output": {"summary": p[2] if len(p) > 2 else ""},
-            }
-            for line in out.splitlines()
-            if line.strip() and "	" in line
-            for p in [line.split("	")]
-        ]
-    if not runs:
-        return CheckStatus(state="missing")
-    if any(r.get("status") != "completed" for r in runs):
-        return CheckStatus(state="pending")
-    if any(r.get("conclusion") not in ("success", "skipped", "neutral") for r in runs):
-        log = next(
-            (
-                r.get("output", {}).get("summary") or ""
-                for r in runs
-                if r.get("conclusion") not in ("success", "skipped", "neutral")
-            ),
-            "",
-        )
-        return CheckStatus(state="red", log=log[:4000])
-    return CheckStatus(state="green")
+    return runs
 
 
 async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:

@@ -19,6 +19,7 @@ class Ticket:
     title: str
     scope: str
     blocked_by: tuple[str, ...] = ()
+    checks: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -30,8 +31,18 @@ class AgentRunResult:
 
 
 @dataclass(frozen=True)
+class CheckRun:
+    name: str
+    status: str
+    conclusion: str = ""
+    log: str = ""
+    started_at: str = ""
+    id: int = 0
+
+
+@dataclass(frozen=True)
 class CheckStatus:
-    """CI check-runs verdict for a commit SHA. state: pending|green|red|missing."""
+    """Evaluated CI verdict. state: pending|green|red|missing|timeout."""
 
     state: str
     log: str = ""
