@@ -75,11 +75,13 @@ spec_id: "001"
 
 - scope: web/login
 - blocked_by: [T5]
+- checks: [backend, frontend]
 
 ## T7: Angular transactions
 
 - scope: web/tx
 - blocked_by: [T6]
+- checks: [backend, frontend]
 """
 
 TASK_QUEUE = "feature-coder-test"
@@ -143,6 +145,11 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     @act
     async def draft_tickets(spec: Spec) -> str:
         backend.calls.append("draft_tickets")
+        return backend.tickets_md
+
+    @act
+    async def read_tickets(spec_id: str, branch: str) -> str:
+        backend.calls.append(f"read_tickets:{branch}")
         return backend.tickets_md
 
     @act
@@ -240,6 +247,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     return [
         load_spec,
         draft_tickets,
+        read_tickets,
         write_spec_file,
         ensure_branch_activity,
         run_ticket,
@@ -477,6 +485,20 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         model_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
         self.assertEqual(sorted(c.split(":")[1] for c in model_calls), ["T4", "T5", "T6", "T7"])
         self.assertEqual([t.ticket_id for t in result.tickets], ["T4", "T5", "T6", "T7"])
+
+    async def test_reads_approved_tickets_from_spec_branch(self) -> None:
+        backend = FakeBackend()
+
+        result = await self._run_workflow(
+            backend,
+            "wf-read-tickets",
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "completed")
+        self.assertIn("read_tickets:spec/001", backend.calls)
+        self.assertNotIn("draft_tickets", backend.calls)
+        self.assertNotIn("write_spec_file:tickets.md", backend.calls)
 
     async def test_max_tickets_pauses_after_one_new_integration(self) -> None:
         backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
