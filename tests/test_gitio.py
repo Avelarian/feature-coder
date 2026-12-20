@@ -243,6 +243,46 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(rest.await_count, 3)
 
+    async def test_fast_forward_rejects_source_that_moved_from_written_sha(self) -> None:
+        rest = AsyncMock(return_value=ref_response("new-source-sha"))
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            with self.assertRaisesRegex(GitHubVerificationError, "written-sha"):
+                await gitio.fast_forward(
+                    "spec/001",
+                    "ticket/001-T4-a1",
+                    "written-sha",
+                )
+
+        self.assertEqual(rest.await_count, 1)
+
+    async def test_fast_forward_uses_the_expected_written_sha(self) -> None:
+        rest = AsyncMock(
+            side_effect=[
+                ref_response("written-sha"),
+                json_response({}),
+                ref_response("written-sha"),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            await gitio.fast_forward(
+                "spec/001",
+                "ticket/001-T4-a1",
+                "written-sha",
+            )
+
+        patch_call = rest.await_args_list[1]
+        self.assertEqual(patch_call.args[0], "PATCH")
+        self.assertEqual(
+            patch_call.kwargs["json"],
+            {"sha": "written-sha", "force": False},
+        )
+
     async def test_write_text_reads_back_commit_head(self) -> None:
         content = base64.b64encode(b"old content").decode()
         rest = AsyncMock(

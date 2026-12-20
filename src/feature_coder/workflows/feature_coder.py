@@ -17,7 +17,6 @@ from typing_extensions import TypedDict
 from .. import decisions, parsing
 from ..activities import (
     check_github_token_activity,
-    commit_sha,
     ensure_branch_activity,
     fast_forward_activity,
     load_spec,
@@ -27,6 +26,7 @@ from ..activities import (
     read_tickets,
     run_ticket,
     ticket_integrated,
+    write_file_changes_activity,
     write_spec_file,
 )
 from ..constants import BASE_BRANCH
@@ -177,8 +177,16 @@ class FeatureCoderWorkflow:
             )
             attempts = attempt
             cost += run.cost_eur
-            check = await self._poll_ci(branch, decisions.required_checks(ticket))
-            protected_ok = await self._call(protected_check, spec_branch, branch)
+            written_sha = await self._call(
+                write_file_changes_activity,
+                branch,
+                list(run.changes),
+                ticket.scope,
+                f"feature-coder-write/{spec.spec_id}/{ticket.id}/a{attempt}",
+                f"feature-coder: {spec.spec_id} {ticket.id} attempt {attempt}",
+            )
+            check = await self._poll_ci(written_sha, decisions.required_checks(ticket))
+            protected_ok = await self._call(protected_check, spec_branch, written_sha)
             ok = check.state == "green" and protected_ok
             if run.questions:
                 await self._call(
@@ -193,7 +201,7 @@ class FeatureCoderWorkflow:
                 self._answers = None
             action = decisions.next_action(ok, attempts)
             if action == "next":
-                await self._call(fast_forward_activity, spec_branch, branch)
+                await self._call(fast_forward_activity, spec_branch, branch, written_sha)
                 self._ticket_deadline = None
                 return TicketOutcome(
                     status="green",
@@ -202,7 +210,7 @@ class FeatureCoderWorkflow:
                         ticket_id=ticket.id,
                         status="green",
                         attempts=attempts,
-                        commit_sha=run.commit_sha,
+                        commit_sha=written_sha,
                         report=self._report(run.report, check.log),
                         cost_eur=cost,
                     ),
@@ -216,7 +224,7 @@ class FeatureCoderWorkflow:
                         ticket_id=ticket.id,
                         status="blocked",
                         attempts=attempts,
-                        commit_sha=run.commit_sha,
+                        commit_sha=written_sha,
                         report=self._report(
                             f"CI {check.state} "
                             f"({decisions.check_outcome(check.state)}): {check.log}",
@@ -231,9 +239,7 @@ class FeatureCoderWorkflow:
                 fix_report = run.report
         raise RuntimeError("unreachable")
 
-    async def _poll_ci(self, branch: str, required: tuple[str, ...]) -> CheckStatus:
-        sha = await self._call(commit_sha, branch)
-
+    async def _poll_ci(self, sha: str, required: tuple[str, ...]) -> CheckStatus:
         def infra_reason(runs: list[CheckRun]) -> str | None:
             check = decisions.evaluate_checks(runs, required)
             if check.state in ("pending", "missing"):

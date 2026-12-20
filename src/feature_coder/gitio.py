@@ -358,10 +358,19 @@ async def ensure_branch(base: str, branch: str) -> None:
         )
 
 
-async def fast_forward(target_branch: str, source_branch: str) -> None:
-    """Point target_branch at source_branch's head and verify the result."""
+async def fast_forward(
+    target_branch: str,
+    source_branch: str,
+    expected_sha: str | None = None,
+) -> None:
+    """Point target_branch at the verified source head and verify the result."""
     source = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{source_branch}")
-    expected_sha = _ref_sha(source)
+    source_sha = _ref_sha(source)
+    if expected_sha is not None and source_sha != expected_sha:
+        raise GitHubVerificationError(
+            f"fast-forward source {source_branch} points to {source_sha}, expected {expected_sha}"
+        )
+    expected_sha = source_sha
     await _rest(
         "PATCH",
         f"/repos/{TARGET_REPO}/git/refs/heads/{target_branch}",

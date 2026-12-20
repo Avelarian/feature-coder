@@ -71,7 +71,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.report, "implemented")
         self.assertEqual(result.questions, "Need clarification?")
         self.assertEqual(result.cost_eur, 0.0)
-        self.assertEqual(result.commit_sha, "")
+        self.assertFalse(hasattr(result, "commit_sha"))
 
         run_kwargs = agent.run.await_args.kwargs
         self.assertIs(run_kwargs["output_type"], CoderOutput)

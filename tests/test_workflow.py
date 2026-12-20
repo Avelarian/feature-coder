@@ -19,7 +19,7 @@ from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 from feature_coder.errors import GitHubHardError, GitHubInfraError, InfraError
-from feature_coder.models import AgentRunResult, CheckRun, Spec, SpecRunResult, Ticket
+from feature_coder.models import AgentRunResult, CheckRun, FileChange, Spec, SpecRunResult, Ticket
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 SPEC = Spec(spec_id="001", title="Family bank core", status="draft", body="Body with breakdown")
@@ -115,6 +115,7 @@ class FakeBackend:
         self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
         self.written: dict[str, str] = {}
+        self.change_sets: dict[str, list[FileChange]] = {}
         self._check_idx = 0
         self._poll_idx = 0
         self._run_infra_idx = 0
@@ -182,11 +183,23 @@ def make_activities(backend: FakeBackend) -> list[Any]:
                 backend.infra_failed.set()
             raise error
         return AgentRunResult(
-            commit_sha=f"sha-{ticket.id}-a{attempt}",
+            changes=(FileChange(path=f"src/{ticket.id}.rs", content="code"),),
             report="did the thing",
             questions=backend.questions if (attempt == 1 and ticket.id == "T1") else "",
             cost_eur=backend.cost,
         )
+
+    @act
+    async def write_file_changes_activity(
+        branch: str,
+        changes: list[FileChange],
+        scope: str,
+        idempotency_key: str,
+        message: str,
+    ) -> str:
+        backend.calls.append(f"write_changes:{branch}:{idempotency_key}")
+        backend.change_sets[branch] = changes
+        return f"written-sha-{branch}"
 
     @act
     async def commit_sha(branch: str) -> str:
@@ -195,6 +208,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
 
     @act
     async def poll_checks(sha: str) -> list[CheckRun]:
+        backend.calls.append(f"poll_sha:{sha}")
         index = backend._poll_idx
         backend._poll_idx += 1
         if backend.runs_plan is not None:
@@ -233,11 +247,17 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     @act
     async def protected_check(base: str, head: str) -> bool:
         backend.calls.append("protected_check")
+        backend.calls.append(f"protected_head:{head}")
         return True
 
     @act
-    async def fast_forward_activity(target: str, source: str) -> None:
+    async def fast_forward_activity(
+        target: str,
+        source: str,
+        expected_sha: str | None = None,
+    ) -> None:
         backend.calls.append(f"ff:{source}->{target}")
+        backend.calls.append(f"ff_sha:{expected_sha}")
 
     @act
     async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
@@ -260,6 +280,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         write_spec_file,
         ensure_branch_activity,
         run_ticket,
+        write_file_changes_activity,
         commit_sha,
         poll_checks,
         protected_check,
@@ -343,6 +364,20 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.pr_url.startswith("https://"))
         self.assertIn("open_pr:spec/001", backend.calls)
         self.assertEqual(backend.calls[0], "check_github_token")
+        written_sha = "written-sha-ticket/001-T1-a1"
+        self.assertEqual(result.tickets[0].commit_sha, written_sha)
+        self.assertIn(f"poll_sha:{written_sha}", backend.calls)
+        self.assertIn(f"protected_head:{written_sha}", backend.calls)
+        self.assertIn(f"ff_sha:{written_sha}", backend.calls)
+        self.assertIn(
+            "write_changes:ticket/001-T1-a1:feature-coder-write/001/T1/a1",
+            backend.calls,
+        )
+        self.assertNotIn("commit_sha:ticket/001-T1-a1", backend.calls)
+        self.assertEqual(
+            backend.change_sets["ticket/001-T1-a1"],
+            [FileChange(path="src/T1.rs", content="code")],
+        )
 
     async def test_token_preflight_failure_stops_before_other_io(self) -> None:
         backend = FakeBackend(
