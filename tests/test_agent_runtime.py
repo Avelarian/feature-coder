@@ -2,7 +2,10 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from mistralai import agents
+
 from feature_coder import gitio
+from feature_coder.errors import InfraError
 from feature_coder.gitio import CoderFileChange, CoderOutput
 from feature_coder.models import AgentRunResult, FileChange, Spec, Ticket
 
@@ -115,6 +118,23 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             "feature-coder-agent/001/T6/a2",
         )
         self.assertIn("previous report", agent.run.await_args.args[0])
+
+    async def test_running_turn_is_infra_and_is_not_cancelled(self) -> None:
+        agent, session = make_agent(None)
+        agent.run = AsyncMock(
+            return_value=agents.Running(
+                session_id="session-1",
+                turn_id="turn-1",
+                cursor="cursor",
+                text=None,
+            )
+        )
+
+        with self.assertRaisesRegex(InfraError, "still running"):
+            await call_runtime(agent)
+
+        agent.session.assert_not_called()
+        session.cancel.assert_not_called()
 
     async def test_invalid_output_still_cancels_the_session(self) -> None:
         agent, session = make_agent(None)

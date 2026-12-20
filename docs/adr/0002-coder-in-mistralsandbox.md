@@ -32,6 +32,7 @@ the full required suite. Egress hardening is deferred until after that run.
 ## Idempotency and cleanup
 
 `Agent.run` uses an idempotency key per spec, ticket, and attempt. The worker
-uses a separate key for the atomic write. The agent session is cancelled in
-`finally` when a session ID is available, and token-usage cost accounting and
-the hard cost cap are unchanged.
+uses a separate key for the atomic write. Completed turns cancel the session in
+`finally`; `Busy` and `Running` turns stay active for an idempotent retry and
+raise infrastructure errors. Token-usage cost accounting and the hard cost cap
+are unchanged.

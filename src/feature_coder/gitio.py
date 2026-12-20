@@ -22,6 +22,7 @@ from .errors import (
     GitHubHardError,
     GitHubInfraError,
     GitHubVerificationError,
+    InfraError,
     MissingGitHubTokenError,
 )
 from .file_changes import validate_file_changes
@@ -493,6 +494,8 @@ async def run_agent_in_sandbox(
     spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
+    from mistralai import agents
+
     from .agent import build_coder_agent, project_for_ticket
 
     setup = (
@@ -520,6 +523,8 @@ async def run_agent_in_sandbox(
             on_event=on_event,
             idempotency_key=idempotency_key,
         )
+        if isinstance(result, (agents.Busy, agents.Running)):
+            raise InfraError("infra: coder turn is still running")
         try:
             output = getattr(result, "output", None)
             if not isinstance(output, CoderOutput):
