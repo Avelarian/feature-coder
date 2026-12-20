@@ -17,13 +17,13 @@ from typing_extensions import TypedDict
 from .. import decisions, parsing
 from ..activities import (
     commit_sha,
-    draft_tickets,
     ensure_branch_activity,
     fast_forward_activity,
     load_spec,
     open_pr_activity,
     poll_checks,
     protected_check,
+    read_tickets,
     run_ticket,
     ticket_integrated,
     write_spec_file,
@@ -94,8 +94,7 @@ class FeatureCoderWorkflow:
         spec_branch = f"spec/{spec_id}"
         await self._call(ensure_branch_activity, BASE_BRANCH, spec_branch)
 
-        tickets_md = await self._call(draft_tickets, spec)
-        await self._call(write_spec_file, spec.spec_id, spec_branch, "tickets.md", tickets_md)
+        tickets_md = await self._call(read_tickets, spec.spec_id, spec_branch)
         await workflows.workflow.wait_condition(lambda: self._tickets_approved)
 
         tickets = parsing.parse_tickets(tickets_md)

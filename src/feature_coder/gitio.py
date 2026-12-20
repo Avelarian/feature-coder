@@ -348,6 +348,7 @@ def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_rep
         if fix_report
         else ""
     )
+    done_section = f"Done when: {ticket.done_when}\n" if ticket.done_when else ""
     return f"""You are implementing one ticket of spec {spec.spec_id} in the fambank repo.
 
 Spec:
@@ -355,7 +356,7 @@ Spec:
 
 Ticket {ticket.id}: {ticket.title}
 Scope (touch only these areas): {ticket.scope}
-Branch: {branch} (already cloned at /workspace/fambank, checked out on {branch})
+{done_section}Branch: {branch} (already cloned at /workspace/fambank, checked out on {branch})
 
 Rules:
 - TDD: write a failing test first, then make it pass, then refactor.

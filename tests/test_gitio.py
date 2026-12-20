@@ -14,6 +14,7 @@ from feature_coder.errors import (
     MissingGitHubTokenError,
 )
 from feature_coder.gitio import _rest
+from feature_coder.models import Spec, Ticket
 
 
 def response(status_code: int, text: str) -> httpx.Response:
@@ -261,6 +262,30 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
 
     async def test_sandbox_git_fallback_is_removed(self) -> None:
         self.assertFalse(hasattr(gitio, "_run_git_script"))
+
+
+class TestCoderPrompt(unittest.TestCase):
+    def setUp(self) -> None:
+        self.spec = Spec(spec_id="001", title="Family bank", status="draft", body="Spec body")
+
+    def test_prompt_includes_done_when(self) -> None:
+        ticket = Ticket(
+            id="T4",
+            title="POST transactions",
+            scope="backend/tests/transactions*.rs",
+            done_when="Authenticated callers receive 201.",
+        )
+
+        prompt = gitio._coder_prompt(self.spec, ticket, "ticket/001-T4-a1", 1, "")
+
+        self.assertIn("Done when: Authenticated callers receive 201.", prompt)
+
+    def test_prompt_omits_empty_done_when(self) -> None:
+        ticket = Ticket(id="T1", title="Domain", scope="backend/src/domain")
+
+        prompt = gitio._coder_prompt(self.spec, ticket, "ticket/001-T1-a1", 1, "")
+
+        self.assertNotIn("Done when:", prompt)
 
 
 if __name__ == "__main__":
