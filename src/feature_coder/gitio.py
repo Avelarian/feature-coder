@@ -1,8 +1,8 @@
 """GitHub REST I/O and coding-agent sandbox runs.
 
 Worker reads, writes, branch operations, and PR management use GitHub REST with
-`GITHUB_TOKEN`. The coding sandbox uses a public clone URL and GitHubBinding for
-its own clone/push; no credential is embedded in its setup script or prompt.
+`GITHUB_TOKEN`. The coding sandbox uses a public clone URL without push
+credentials; the agent returns file changes for the worker to validate and write.
 """
 
 from __future__ import annotations
