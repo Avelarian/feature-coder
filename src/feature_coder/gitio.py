@@ -242,7 +242,7 @@ async def check_runs(sha: str) -> list[CheckRun]:
 
 
 async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
-    """Return whether the latest ticket branch head is contained in spec_branch."""
+    """Return whether any ticket attempt head is contained in spec_branch."""
     prefix = f"ticket/{spec_id}-{ticket_id}-a"
     response = await _rest(
         "GET",
@@ -250,14 +250,14 @@ async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> b
         params={"per_page": 100},
     )
     candidates = [branch["name"] for branch in response.json() if branch["name"].startswith(prefix)]
-    if not candidates:
-        return False
-    branch = sorted(candidates)[-1]
-    comparison = await _rest(
-        "GET",
-        f"/repos/{TARGET_REPO}/compare/{spec_branch}...{branch}",
-    )
-    return comparison.json().get("status") in ("behind", "identical")
+    for branch in sorted(candidates, reverse=True):
+        comparison = await _rest(
+            "GET",
+            f"/repos/{TARGET_REPO}/compare/{spec_branch}...{branch}",
+        )
+        if comparison.json().get("status") in ("behind", "identical"):
+            return True
+    return False
 
 
 def protected_paths_untouched(files: list[str]) -> bool:
