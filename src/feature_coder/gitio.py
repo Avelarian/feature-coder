@@ -10,7 +10,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import os
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -23,7 +24,8 @@ from .errors import (
     GitHubVerificationError,
     MissingGitHubTokenError,
 )
-from .models import AgentRunResult, CheckRun, Spec, Ticket
+from .file_changes import validate_file_changes
+from .models import AgentRunResult, CheckRun, FileChange, Spec, Ticket
 
 GITHUB_API = "https://api.github.com"
 PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
@@ -111,6 +113,39 @@ def _ref_sha(response: httpx.Response) -> str:
     return sha
 
 
+def _object_sha(response: httpx.Response, description: str) -> str:
+    payload: Any = response.json()
+    sha = payload.get("sha")
+    if not isinstance(sha, str) or not sha:
+        raise GitHubVerificationError(f"GitHub {description} response is missing sha")
+    return sha
+
+
+def _commit_tree_sha(response: httpx.Response) -> str:
+    payload: Any = response.json()
+    tree = payload.get("tree")
+    sha = tree.get("sha") if isinstance(tree, dict) else None
+    if not isinstance(sha, str) or not sha:
+        raise GitHubVerificationError("GitHub commit response is missing tree.sha")
+    return sha
+
+
+def _tree_entries(response: httpx.Response) -> dict[str, dict[str, Any]]:
+    payload: Any = response.json()
+    if payload.get("truncated") is True:
+        raise GitHubVerificationError("GitHub base tree is truncated")
+    raw_entries = payload.get("tree", [])
+    if not isinstance(raw_entries, list):
+        raise GitHubVerificationError("GitHub tree response is missing tree entries")
+    entries: dict[str, dict[str, Any]] = {}
+    for raw in raw_entries:
+        if not isinstance(raw, dict) or not isinstance(raw.get("path"), str):
+            raise GitHubVerificationError("GitHub tree response has an invalid entry")
+        item = cast(dict[str, Any], raw)
+        entries[cast(str, item["path"])] = item
+    return entries
+
+
 def _pr_url(response: httpx.Response) -> str:
     payload: Any = response.json()
     value = payload.get("html_url")
@@ -174,6 +209,109 @@ async def write_text(path: str, content: str, branch: str, message: str) -> str:
             f"write head mismatch for {branch}: expected {commit_sha}, got {actual_sha}"
         )
     return commit_sha
+
+
+async def write_file_changes(
+    branch: str,
+    changes: Sequence[FileChange],
+    *,
+    scope: str,
+    idempotency_key: str,
+    message: str,
+) -> str:
+    """Validate and atomically commit file changes through the Git Data API."""
+    validated = validate_file_changes(changes, scope)
+    if not idempotency_key.strip():
+        raise ValueError("idempotency_key must not be empty")
+
+    ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
+    head_sha = _ref_sha(ref)
+    if not validated:
+        return head_sha
+
+    commit = await _rest("GET", f"/repos/{TARGET_REPO}/git/commits/{head_sha}")
+    base_tree_sha = _commit_tree_sha(commit)
+    tree = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/git/trees/{base_tree_sha}",
+        params={"recursive": "1"},
+    )
+    base_entries = _tree_entries(tree)
+    tree_entries: list[dict[str, Any]] = []
+
+    for change in validated:
+        existing = base_entries.get(change.path)
+        if existing is not None and existing.get("type") != "blob":
+            raise GitHubVerificationError(f"{change.path}: base entry is not a blob")
+        if change.content is None:
+            if existing is None:
+                continue
+            tree_entries.append(
+                {
+                    "path": change.path,
+                    "mode": str(existing.get("mode") or "100644"),
+                    "type": "blob",
+                    "sha": None,
+                }
+            )
+            continue
+
+        blob = await _rest(
+            "POST",
+            f"/repos/{TARGET_REPO}/git/blobs",
+            json={"content": change.content, "encoding": "utf-8"},
+        )
+        blob_sha = _object_sha(blob, "blob")
+        if existing is not None and existing.get("sha") == blob_sha:
+            continue
+        mode = str(existing.get("mode") or "100644") if existing is not None else "100644"
+        tree_entries.append(
+            {
+                "path": change.path,
+                "mode": mode,
+                "type": "blob",
+                "sha": blob_sha,
+            }
+        )
+
+    if not tree_entries:
+        return head_sha
+
+    new_tree = await _rest(
+        "POST",
+        f"/repos/{TARGET_REPO}/git/trees",
+        json={"base_tree": base_tree_sha, "tree": tree_entries},
+    )
+    new_tree_sha = _object_sha(new_tree, "tree")
+    if new_tree_sha == base_tree_sha:
+        return head_sha
+
+    new_commit = await _rest(
+        "POST",
+        f"/repos/{TARGET_REPO}/git/commits",
+        json={
+            "message": f"{message}\n\nIdempotency-Key: {idempotency_key}",
+            "tree": new_tree_sha,
+            "parents": [head_sha],
+        },
+    )
+    new_commit_sha = _object_sha(new_commit, "commit")
+    await _rest(
+        "PATCH",
+        f"/repos/{TARGET_REPO}/git/refs/heads/{branch}",
+        json={"sha": new_commit_sha, "force": False},
+    )
+
+    actual_ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
+    actual_sha = _ref_sha(actual_ref)
+    if actual_sha != new_commit_sha:
+        raise GitHubVerificationError(
+            f"write head mismatch for {branch}: expected {new_commit_sha}, got {actual_sha}"
+        )
+    verified_commit = await _rest("GET", f"/repos/{TARGET_REPO}/git/commits/{actual_sha}")
+    if _commit_tree_sha(verified_commit) != new_tree_sha:
+        raise GitHubVerificationError(f"commit tree mismatch for {actual_sha}")
+    return actual_sha
 
 
 async def ensure_branch(base: str, branch: str) -> None:
