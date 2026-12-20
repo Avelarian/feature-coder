@@ -53,6 +53,16 @@ def client_returning(result: httpx.Response) -> MagicMock:
     return client
 
 
+def integration_rest(branches: list[str], statuses: dict[str, str]) -> AsyncMock:
+    async def fake_rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
+        if path.endswith("/branches"):
+            return json_response([{"name": branch} for branch in branches])
+        branch = path.rsplit("...", 1)[-1]
+        return json_response({"status": statuses[branch]})
+
+    return AsyncMock(side_effect=fake_rest)
+
+
 class TestRest(unittest.IsolatedAsyncioTestCase):
     async def test_4xx_raises_hard_error_with_status_and_excerpt(self) -> None:
         client = client_returning(response(422, "fast-forward refused"))
@@ -262,6 +272,50 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
 
     async def test_sandbox_git_fallback_is_removed(self) -> None:
         self.assertFalse(hasattr(gitio, "_run_git_script"))
+
+
+class TestTicketIntegrated(unittest.IsolatedAsyncioTestCase):
+    async def test_earlier_integrated_attempt_counts_when_latest_diverged(self) -> None:
+        branches = [
+            "ticket/001-T1-a1",
+            "ticket/001-T1-a2",
+            "ticket/001-T1-a3",
+        ]
+        rest = integration_rest(
+            branches,
+            {
+                "ticket/001-T1-a1": "behind",
+                "ticket/001-T1-a2": "identical",
+                "ticket/001-T1-a3": "diverged",
+            },
+        )
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ticket_integrated("spec/001", "001", "T1")
+
+        self.assertTrue(result)
+
+    async def test_no_contained_attempt_is_not_integrated(self) -> None:
+        branches = ["ticket/001-T1-a1", "ticket/001-T1-a2"]
+        rest = integration_rest(
+            branches,
+            {
+                "ticket/001-T1-a1": "diverged",
+                "ticket/001-T1-a2": "ahead",
+            },
+        )
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ticket_integrated("spec/001", "001", "T1")
+
+        self.assertFalse(result)
+        self.assertEqual(rest.await_count, 3)
+
+    async def test_no_attempt_branches_is_not_integrated(self) -> None:
+        rest = integration_rest([], {})
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ticket_integrated("spec/001", "001", "T1")
+
+        self.assertFalse(result)
+        self.assertEqual(rest.await_count, 1)
 
 
 class TestCoderPrompt(unittest.TestCase):
