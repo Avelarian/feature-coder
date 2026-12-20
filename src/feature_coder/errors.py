@@ -2,9 +2,45 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from http import HTTPStatus
+
+from mistralai.workflows.exceptions import WorkflowsException
 
 
 class InfraError(RuntimeError):
+    pass
+
+
+class GitHubHardError(WorkflowsException):
+    def __init__(self, message: str, *, status_code: int, body_excerpt: str) -> None:
+        self.status_code = status_code
+        self.body_excerpt = body_excerpt
+        super().__init__(
+            message=message,
+            status=HTTPStatus(status_code),
+            code="github_hard_error",
+        )
+
+
+class GitHubInfraError(InfraError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None,
+        body_excerpt: str,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body_excerpt = body_excerpt
+
+
+class MissingGitHubTokenError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("GITHUB_TOKEN missing")
+
+
+class GitHubVerificationError(RuntimeError):
     pass
 
 
