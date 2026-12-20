@@ -83,6 +83,11 @@ def evaluate_checks(runs: Sequence[CheckRun], required: tuple[str, ...]) -> Chec
     )
 
 
+def validate_max_tickets(max_tickets: int | None) -> None:
+    if max_tickets is not None and max_tickets < 1:
+        raise ValueError("max_tickets must be positive")
+
+
 def is_capped(spent_eur: float, cap_eur: float) -> bool:
     return spent_eur >= cap_eur
 

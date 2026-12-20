@@ -6,6 +6,7 @@ from decisions.py (pure). Signals: `tickets_approved`, `answers`, and `resume`.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, TypeVar
@@ -28,7 +29,7 @@ from ..activities import (
     write_spec_file,
 )
 from ..constants import BASE_BRANCH
-from ..errors import is_infra_error
+from ..errors import is_infra_error, root_error
 from ..models import (
     AgentRunResult,
     CheckRun,
@@ -40,6 +41,7 @@ from ..models import (
 )
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 
 class TicketOutcome(TypedDict):
@@ -82,7 +84,9 @@ class FeatureCoderWorkflow:
         spec_id: str,
         cap_eur: float = decisions.DEFAULT_CAP_EUR,
         infra_backoff_base_seconds: int = decisions.INFRA_BACKOFF_BASE_SECONDS,
+        max_tickets: int | None = None,
     ) -> SpecRunResult:
+        decisions.validate_max_tickets(max_tickets)
         result = SpecRunResult(spec_id=spec_id, status="completed")
         self._status = "running"
         self._infra_backoff_base_seconds = infra_backoff_base_seconds
@@ -102,6 +106,7 @@ class FeatureCoderWorkflow:
             if await self._call(ticket_integrated, spec_branch, spec.spec_id, candidate.id):
                 done.add(candidate.id)
         spent = 0.0
+        integrated_this_run = 0
         while result.status == "completed":
             if decisions.is_capped(spent, cap_eur):
                 result.status = "capped"
@@ -118,14 +123,17 @@ class FeatureCoderWorkflow:
                 result.status = outcome["status"]
                 break
             done.add(ticket.id)
+            integrated_this_run += 1
+            if max_tickets is not None and integrated_this_run >= max_tickets:
+                result.status = "paused_max_tickets"
 
-        if result.status == "completed":
+        result.total_cost_eur = spent
+        if result.status in ("completed", "paused_max_tickets"):
             title = f"[{spec_id}] {spec.title}"
             body = self._pr_body(result)
             result.pr_url = await self._call(
                 open_pr_activity, spec_branch, BASE_BRANCH, title, body
             )
-        result.total_cost_eur = spent
         self._status = result.status
         self._ticket_deadline = None
         return result
@@ -246,14 +254,18 @@ class FeatureCoderWorkflow:
         timeout: timedelta | None = None,
         infra_result: Callable[[T], str | None] | None = None,
     ) -> T:
+        activity_name = getattr(activity, "__name__", type(activity).__name__)
         deadline = workflows.workflow.now() + timeout if timeout is not None else None
         while True:
             now = workflows.workflow.now()
             if self._ticket_deadline is not None and now >= self._ticket_deadline:
-                await self._record_infra("per-ticket timeout", force_pause=True)
+                await self._record_infra(
+                    f"{activity_name} TimeoutError: per-ticket timeout",
+                    force_pause=True,
+                )
                 now = workflows.workflow.now()
             if deadline is not None and now >= deadline:
-                await self._record_infra("CI timeout")
+                await self._record_infra(f"{activity_name} TimeoutError: CI timeout")
                 assert timeout is not None
                 deadline = workflows.workflow.now() + timeout
             try:
@@ -261,26 +273,34 @@ class FeatureCoderWorkflow:
             except Exception as error:
                 if not is_infra_error(error):
                     raise
-                await self._record_infra(str(error))
+                cause = root_error(error)
+                await self._record_infra(f"{activity_name} {type(cause).__name__}: {cause}")
                 continue
             reason = infra_result(result) if infra_result is not None else None
             if reason is None:
                 self._consecutive_infra = 0
                 return result
-            await self._record_infra(reason)
+            await self._record_infra(f"{activity_name} infra_result: {reason}")
 
     async def _record_infra(self, reason: str, force_pause: bool = False) -> None:
         self._consecutive_infra += 1
-        self._infra_notes.append(reason[:1000])
-        self._infra_notes = self._infra_notes[-10:]
-        if force_pause or self._consecutive_infra >= decisions.MAX_CONSECUTIVE_INFRA_FAILURES:
-            await self._pause_infra(reason)
-            return
-        await workflows.workflow.sleep(
-            decisions.infra_backoff_seconds(
-                self._consecutive_infra, self._infra_backoff_base_seconds
+        pause = force_pause or self._consecutive_infra >= decisions.MAX_CONSECUTIVE_INFRA_FAILURES
+        delay = (
+            0
+            if pause
+            else decisions.infra_backoff_seconds(
+                self._consecutive_infra,
+                self._infra_backoff_base_seconds,
             )
         )
+        note = f"retry={self._consecutive_infra} delay={delay}s {reason}"
+        self._infra_notes.append(note[:1000])
+        self._infra_notes = self._infra_notes[-10:]
+        logger.warning("infra retry=%d delay=%ds %s", self._consecutive_infra, delay, reason)
+        if pause:
+            await self._pause_infra(reason)
+            return
+        await workflows.workflow.sleep(delay)
 
     async def _pause_infra(self, reason: str) -> None:
         self._status = "infra_unavailable"

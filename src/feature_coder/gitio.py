@@ -1,43 +1,44 @@
-"""All side effects of the chain live here: GitHub I/O and sandbox runs.
+"""GitHub REST I/O and coding-agent sandbox runs.
 
-All GitHub operations run inside a fresh MistralSandbox whose GitHubBinding
-injects the session user's GitHub credential (git and gh work there). This is
-the only sanctioned write path for branches/files; the deployed worker needs
-the `cloud_user` role for sandboxes. Reads (spec, tickets, diffs) and PR
-management use the same sandbox via git/gh.
-
-Sandbox runs use mistralai-agents; the coder sandbox is seeded with a clone
-of the ticket branch and bound to the target repo.
+Worker reads, writes, branch operations, and PR management use GitHub REST with
+`GITHUB_TOKEN`. The coding sandbox uses a public clone URL and GitHubBinding for
+its own clone/push; no credential is embedded in its setup script or prompt.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import os
-import shlex
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
 
 from .constants import BASE_BRANCH, PROTECTED_PATHS, TARGET_REPO
+from .errors import (
+    GitHubHardError,
+    GitHubInfraError,
+    GitHubVerificationError,
+    MissingGitHubTokenError,
+)
 from .models import AgentRunResult, CheckRun, Spec, Ticket
 
-CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 GITHUB_API = "https://api.github.com"
+PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
 
 
-def _env_token() -> str | None:
-    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+def _env_token() -> str:
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        raise MissingGitHubTokenError()
+    return token
 
 
 @contextlib.contextmanager
 def _agent_model_key() -> Any:
-    """Point mistralai-agents at AGENT_API_KEY (model access) when bound.
-
-    The deployment's service-account key can call the Workflows API but not
-    /v1/models, so sandbox agent runs need the user's model key.
-    """
+    """Point mistralai-agents at AGENT_API_KEY (model access) when bound."""
     override = os.environ.get("AGENT_API_KEY")
     if not override:
         yield
@@ -55,194 +56,167 @@ def _agent_model_key() -> Any:
 
 async def _rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
     token = _env_token()
-    if not token:
-        raise RuntimeError("no GITHUB_TOKEN")
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-    async with httpx.AsyncClient(base_url=GITHUB_API, headers=headers, timeout=60) as client:
-        return await client.request(method, path, **kwargs)
+    try:
+        async with httpx.AsyncClient(base_url=GITHUB_API, headers=headers, timeout=60) as client:
+            response = await client.request(method, path, **kwargs)
+    except httpx.TimeoutException as error:
+        raise GitHubInfraError(
+            f"infra: GitHub {method} {path} timed out: {error}",
+            status_code=None,
+            body_excerpt="",
+        ) from error
 
-
-PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
-SANDBOX_IMAGE = os.environ.get("CODER_SANDBOX_IMAGE", "")
-
-
-async def _run_git_script(script: str) -> str:
-    """Run a git/gh script in a fresh MistralSandbox bound to the target repo."""
-    from mistralai import agents
-
-    runner = agents.Agent(
-        model=CODER_MODEL,
-        name="gitops",
-        instructions=(
-            "You are a precise shell operator with git and gh access to the target repo. "
-            "Run the user's shell script exactly, then reply with its full combined output."
-        ),
-        max_iterations=8,
-        environment=(
-            agents.MistralSandbox(
-                image=SANDBOX_IMAGE,
-                network=agents.Network.all(),
-                header_bindings=(
-                    [agents.GitHubBinding(repos=(TARGET_REPO,))] if not _env_token() else []
-                ),
-            )
-            if SANDBOX_IMAGE
-            else agents.MistralSandbox(
-                network=agents.Network.all(),
-                header_bindings=(
-                    [agents.GitHubBinding(repos=(TARGET_REPO,))] if not _env_token() else []
-                ),
-            )
-        ),
-    )
-    with _agent_model_key():
-        result = await runner.run(
-            f"Run this shell script exactly and report its full output:\n```\n{script}\n```"
+    excerpt = " ".join(response.text.split())[:300]
+    message = f"GitHub {method} {path} failed with {response.status_code}: {excerpt}"
+    if 500 <= response.status_code <= 599:
+        raise GitHubInfraError(
+            f"infra: {message}",
+            status_code=response.status_code,
+            body_excerpt=excerpt,
         )
-    return str(result.text or "")
+    if response.status_code >= 400:
+        raise GitHubHardError(
+            message,
+            status_code=response.status_code,
+            body_excerpt=excerpt,
+        )
+    return response
 
 
 def _repo_url() -> str:
-    token = _env_token()
-    if token:
-        return f"https://x-access-token:{token}@github.com/{TARGET_REPO}.git"
     return f"https://github.com/{TARGET_REPO}.git"
 
 
-def _clone(branch: str) -> str:
-    return (
-        "set -e\n"
-        f"git clone --depth 50 --branch {branch} "
-        f"{_repo_url()} /tmp/r\n"
-        "cd /tmp/r\n"
-        "git config user.email 'feature-coder@mistral.ai'\n"
-        "git config user.name 'feature-coder'\n"
-    )
+def _ref_sha(response: httpx.Response) -> str:
+    payload: Any = response.json()
+    sha = payload.get("object", {}).get("sha")
+    if not isinstance(sha, str) or not sha:
+        raise GitHubVerificationError("GitHub ref response is missing object.sha")
+    return sha
+
+
+def _pr_url(response: httpx.Response) -> str:
+    payload: Any = response.json()
+    value = payload.get("html_url")
+    if not isinstance(value, str):
+        raise GitHubVerificationError("GitHub PR response is missing html_url")
+    parsed = urlparse(value)
+    parts = parsed.path.strip("/").split("/")
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != "github.com"
+        or len(parts) != 4
+        or parts[2] != "pull"
+        or not parts[3].isdigit()
+    ):
+        raise GitHubVerificationError(f"invalid GitHub PR URL: {value!r}")
+    return value
 
 
 async def read_text(path: str, branch: str = BASE_BRANCH) -> str:
-    """Read a repo file: REST via env PAT, else git in a sandbox."""
-    import base64
-
-    if _env_token():
-        resp = await _rest("GET", f"/repos/{TARGET_REPO}/contents/{path}", params={"ref": branch})
-        if resp.status_code >= 400:
-            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
-        if data.get("encoding") == "base64":
-            return str(base64.b64decode(data["content"]).decode("utf-8"))
-        return str(data.get("content", ""))
-    script = _clone(branch) + f"cat {path}\n"
-    return await _run_git_script(script)
+    """Read a repo file through the Contents API."""
+    response = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/contents/{path}",
+        params={"ref": branch},
+    )
+    data = response.json()
+    if data.get("encoding") == "base64":
+        return str(base64.b64decode(data["content"]).decode("utf-8"))
+    return str(data.get("content", ""))
 
 
 async def write_text(path: str, content: str, branch: str, message: str) -> str:
-    """Create/update a file on a branch and push. Idempotent for identical content."""
-    import base64
-
-    if _env_token():
-        full = f"/repos/{TARGET_REPO}/contents/{path}"
+    """Create/update a file and verify the branch head afterwards."""
+    full = f"/repos/{TARGET_REPO}/contents/{path}"
+    existing: httpx.Response | None
+    try:
         existing = await _rest("GET", full, params={"ref": branch})
-        payload: dict[str, Any] = {
-            "message": message,
-            "content": base64.b64encode(content.encode()).decode(),
-            "branch": branch,
-        }
-        if existing.status_code == 200:
-            cur = str(base64.b64decode(existing.json()["content"]).decode("utf-8"))
-            if cur == content:
-                return str(existing.json()["sha"])
-            payload["sha"] = str(existing.json()["sha"])
-        data = await _rest("PUT", full, json=payload)
-        if data.status_code >= 400:
-            raise RuntimeError(f"GitHub {data.status_code}: {data.text[:300]}")
-        return str(data.json()["commit"]["sha"])
-    script = (
-        _clone(branch)
-        + f"git checkout -B {branch} origin/{branch}\n"
-        + f"mkdir -p $(dirname {shlex.quote(path)})\n"
-        + f"cat > {shlex.quote(path)} <<'GITIO_EOF'\n{content}\nGITIO_EOF\n"
-        + "if git diff --quiet; then echo UNCHANGED; else\n"
-        + f"git add {shlex.quote(path)} && git commit -m {shlex.quote(message)} "
-        + f"&& git push origin {branch}\n"
-        + "git rev-parse HEAD\nfi\n"
-    )
-    out = await _run_git_script(script)
-    return out.strip().splitlines()[-1] if out.strip() else ""
+    except GitHubHardError as error:
+        if error.status_code != 404:
+            raise
+        existing = None
+
+    payload: dict[str, Any] = {
+        "message": message,
+        "content": base64.b64encode(content.encode()).decode(),
+        "branch": branch,
+    }
+    if existing is not None:
+        data = existing.json()
+        current = str(base64.b64decode(data["content"]).decode("utf-8"))
+        if current == content:
+            return str(data["sha"])
+        payload["sha"] = str(data["sha"])
+
+    data = await _rest("PUT", full, json=payload)
+    commit_sha = str(data.json()["commit"]["sha"])
+    head = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
+    actual_sha = _ref_sha(head)
+    if actual_sha != commit_sha:
+        raise GitHubVerificationError(
+            f"write head mismatch for {branch}: expected {commit_sha}, got {actual_sha}"
+        )
+    return commit_sha
 
 
 async def ensure_branch(base: str, branch: str) -> None:
-    """Create branch from base if missing. Idempotent."""
+    """Create a branch from base if missing and verify its ref."""
     if branch == base:
         return
-    if _env_token():
-        resp = await _rest("GET", f"/repos/{TARGET_REPO}/branches/{branch}")
-        if resp.status_code == 200:
-            return
-        ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{base}")
-        await _rest(
-            "POST",
-            f"/repos/{TARGET_REPO}/git/refs",
-            json={"ref": f"refs/heads/{branch}", "sha": ref.json()["object"]["sha"]},
-        )
+
+    existing: httpx.Response | None
+    try:
+        existing = await _rest("GET", f"/repos/{TARGET_REPO}/branches/{branch}")
+    except GitHubHardError as error:
+        if error.status_code != 404:
+            raise
+        existing = None
+    if existing is not None:
         return
-    script = (
-        f"git clone --depth 1 --branch {base} {_repo_url()} /tmp/r\n"
-        "cd /tmp/r\n"
-        f"git ls-remote --exit-code origin refs/heads/{branch} >/dev/null 2>&1 || "
-        f"(git checkout -b {branch} && git push origin {branch})\n"
+
+    base_ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{base}")
+    expected_sha = _ref_sha(base_ref)
+    await _rest(
+        "POST",
+        f"/repos/{TARGET_REPO}/git/refs",
+        json={"ref": f"refs/heads/{branch}", "sha": expected_sha},
     )
-    await _run_git_script(script)
+    created = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
+    actual_sha = _ref_sha(created)
+    if actual_sha != expected_sha:
+        raise GitHubVerificationError(
+            f"branch {branch} points to {actual_sha}, expected {expected_sha}"
+        )
 
 
 async def fast_forward(target_branch: str, source_branch: str) -> None:
-    """Point target_branch at source_branch's head (sequential tickets only)."""
-    if _env_token():
-        ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{source_branch}")
-        await _rest(
-            "PATCH",
-            f"/repos/{TARGET_REPO}/git/refs/heads/{target_branch}",
-            json={"sha": ref.json()["object"]["sha"], "force": False},
-        )
-        return
-    script = (
-        _clone(source_branch)
-        + f"git fetch --depth 50 origin {target_branch}\n"
-        + f"git push origin HEAD:{target_branch}\n"
+    """Point target_branch at source_branch's head and verify the result."""
+    source = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{source_branch}")
+    expected_sha = _ref_sha(source)
+    await _rest(
+        "PATCH",
+        f"/repos/{TARGET_REPO}/git/refs/heads/{target_branch}",
+        json={"sha": expected_sha, "force": False},
     )
-    await _run_git_script(script)
+    target = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{target_branch}")
+    actual_sha = _ref_sha(target)
+    if actual_sha != expected_sha:
+        raise GitHubVerificationError(
+            f"fast-forward {target_branch} points to {actual_sha}, expected {expected_sha}"
+        )
 
 
 async def changed_files(base: str, head: str) -> list[str]:
-    if _env_token():
-        resp = await _rest("GET", f"/repos/{TARGET_REPO}/compare/{base}...{head}")
-        if resp.status_code >= 400:
-            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
-        return [str(f["filename"]) for f in resp.json().get("files", [])]
-    script = (
-        f"git clone {_repo_url()} /tmp/r\n"
-        "cd /tmp/r\n"
-        f"git fetch --depth 50 origin {base} {head}\n"
-        f"git diff --name-only origin/{base}...origin/{head}\n"
-    )
-    out = await _run_git_script(script)
-    return [
-        line.strip()
-        for line in out.splitlines()
-        if line.strip() and not line.startswith(("Run this", "```"))
-    ]
+    response = await _rest("GET", f"/repos/{TARGET_REPO}/compare/{base}...{head}")
+    return [str(file["filename"]) for file in response.json().get("files", [])]
 
 
 async def commit_sha(branch: str) -> str:
-    """Head SHA of a branch (the ticket branch is pushed by the coder agent)."""
-    if _env_token():
-        ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
-        if ref.status_code >= 400:
-            raise RuntimeError(f"GitHub {ref.status_code}: {ref.text[:300]}")
-        return str(ref.json()["object"]["sha"])
-    script = f"git ls-remote {_repo_url()} refs/heads/{branch} | cut -f1" + "\n"
-    out = await _run_git_script(script)
-    return out.strip().splitlines()[-1]
+    """Head SHA of a branch through the Git Ref API."""
+    response = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
+    return _ref_sha(response)
 
 
 def _check_run(raw: dict[str, Any]) -> CheckRun:
@@ -258,77 +232,32 @@ def _check_run(raw: dict[str, Any]) -> CheckRun:
 
 
 async def check_runs(sha: str) -> list[CheckRun]:
-    if _env_token():
-        resp = await _rest(
-            "GET",
-            f"/repos/{TARGET_REPO}/commits/{sha}/check-runs",
-            params={"per_page": 100},
-            headers={"Accept": "application/vnd.github+json"},
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
-        return [_check_run(raw) for raw in resp.json().get("check_runs", [])]
-
-    script = (
-        f"SHA={sha}"
-        + "\n"
-        + f"gh api --paginate /repos/{TARGET_REPO}/commits/$SHA/check-runs "
-        + '--jq \'.check_runs[] | [.id, .name, .status, .conclusion // "", '
-        + '.started_at // "", .output.summary // ""] | @tsv\''
-        + "\n"
+    response = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/commits/{sha}/check-runs",
+        params={"per_page": 100},
+        headers={"Accept": "application/vnd.github+json"},
     )
-    out = await _run_git_script(script)
-    runs: list[CheckRun] = []
-    for line in out.splitlines():
-        if not line.strip() or "\t" not in line:
-            continue
-        parts = line.split("\t")
-        if len(parts) < 6:
-            continue
-        runs.append(
-            CheckRun(
-                id=int(parts[0]),
-                name=parts[1],
-                status=parts[2],
-                conclusion=parts[3],
-                started_at=parts[4],
-                log=parts[5],
-            )
-        )
-    return runs
+    return [_check_run(raw) for raw in response.json().get("check_runs", [])]
 
 
 async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
-    """True if the latest ticket branch head is an ancestor of spec_branch.
-
-    Uses the compare API: compare(spec...ticket) is "behind"/"identical" when
-    the ticket head is contained in the spec branch (git merge-base semantics).
-    """
-    if _env_token():
-        prefix = f"ticket/{spec_id}-{ticket_id}-a"
-        resp = await _rest("GET", f"/repos/{TARGET_REPO}/branches", params={"per_page": 100})
-        if resp.status_code >= 400:
-            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
-        candidates = [b["name"] for b in resp.json() if b["name"].startswith(prefix)]
-        if not candidates:
-            return False
-        branch = sorted(candidates)[-1]  # highest attempt number
-        cmp = await _rest("GET", f"/repos/{TARGET_REPO}/compare/{spec_branch}...{branch}")
-        if cmp.status_code >= 400:
-            raise RuntimeError(f"GitHub {cmp.status_code}: {cmp.text[:300]}")
-        return cmp.json().get("status") in ("behind", "identical")
-    # sandbox fallback: git merge-base --is-ancestor
-    prefix = f"ticket/{spec_id}-{ticket_id}-a*"
-    script = (
-        f"git clone --depth 50 {_repo_url()} /tmp/r\n"
-        "cd /tmp/r\n"
-        f"git fetch --depth 50 origin {spec_branch} "
-        f"'refs/heads/{prefix}:refs/remotes/origin/ticket/*'\n"
-        f"BR=$(git branch -r --list 'origin/{prefix}' | sort -V | tail -1)\n"
-        f'[ -n "$BR" ] && git merge-base --is-ancestor "$BR" origin/{spec_branch}\n'
+    """Return whether the latest ticket branch head is contained in spec_branch."""
+    prefix = f"ticket/{spec_id}-{ticket_id}-a"
+    response = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/branches",
+        params={"per_page": 100},
     )
-    out = await _run_git_script(script)
-    return out.strip().splitlines()[-1] == "0" if out.strip() else False
+    candidates = [branch["name"] for branch in response.json() if branch["name"].startswith(prefix)]
+    if not candidates:
+        return False
+    branch = sorted(candidates)[-1]
+    comparison = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/compare/{spec_branch}...{branch}",
+    )
+    return comparison.json().get("status") in ("behind", "identical")
 
 
 def protected_paths_untouched(files: list[str]) -> bool:
@@ -336,35 +265,28 @@ def protected_paths_untouched(files: list[str]) -> bool:
 
 
 async def open_pr(head: str, base: str, title: str, body: str) -> str:
-    """Open a PR head->base, or return the existing open one. Idempotent."""
-    if _env_token():
-        owner = TARGET_REPO.split("/", 1)[0]
-        resp = await _rest(
-            "GET",
-            f"/repos/{TARGET_REPO}/pulls",
-            params={"state": "open", "head": f"{owner}:{head}"},
+    """Create or update a PR and return its validated URL."""
+    owner = TARGET_REPO.split("/", 1)[0]
+    existing = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/pulls",
+        params={"state": "open", "head": f"{owner}:{head}"},
+    )
+    pulls = existing.json()
+    if pulls:
+        number = int(pulls[0]["number"])
+        response = await _rest(
+            "PATCH",
+            f"/repos/{TARGET_REPO}/pulls/{number}",
+            json={"title": title, "body": body},
         )
-        if resp.status_code < 400 and resp.json():
-            return str(resp.json()[0]["html_url"])
-        resp = await _rest(
+    else:
+        response = await _rest(
             "POST",
             f"/repos/{TARGET_REPO}/pulls",
             json={"title": title, "body": body, "head": head, "base": base},
         )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"GitHub {resp.status_code}: {resp.text[:300]}")
-        return str(resp.json()["html_url"])
-    script = (
-        _clone(base) + f"URL=$(gh pr list --repo {TARGET_REPO} --state open --head {head} "
-        "--json url --jq '.[0].url // empty')\n"
-        + 'if [ -n "$URL" ]; then echo "$URL"; else\n'
-        + f"gh pr create --repo {TARGET_REPO} --head {head} --base {base} "
-        + '--title "$TITLE" --body "$BODY" --json url --jq \'.url\'\n'
-        + "fi\n"
-    )
-    env = f"TITLE={shlex.quote(title)} BODY={shlex.quote(body)} "
-    out = await _run_git_script(env + script)
-    return out.strip().splitlines()[-1] if out.strip() else ""
+    return _pr_url(response)
 
 
 def _usage_total_tokens(events: list[Any]) -> int:

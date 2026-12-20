@@ -1,0 +1,267 @@
+import base64
+import os
+import unittest
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+
+from feature_coder import gitio
+from feature_coder.errors import (
+    GitHubHardError,
+    GitHubInfraError,
+    GitHubVerificationError,
+    MissingGitHubTokenError,
+)
+from feature_coder.gitio import _rest
+
+
+def response(status_code: int, text: str) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        text=text,
+        request=httpx.Request("GET", "https://api.github.com/test"),
+    )
+
+
+def json_response(payload: Any, status_code: int = 200) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        json=payload,
+        request=httpx.Request("GET", "https://api.github.com/test"),
+    )
+
+
+def ref_response(sha: str) -> httpx.Response:
+    return json_response({"object": {"sha": sha}})
+
+
+def hard_error(status_code: int, excerpt: str = "error") -> GitHubHardError:
+    return GitHubHardError(
+        f"GitHub request failed with {status_code}: {excerpt}",
+        status_code=status_code,
+        body_excerpt=excerpt,
+    )
+
+
+def client_returning(result: httpx.Response) -> MagicMock:
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.request = AsyncMock(return_value=result)
+    return client
+
+
+class TestRest(unittest.IsolatedAsyncioTestCase):
+    async def test_4xx_raises_hard_error_with_status_and_excerpt(self) -> None:
+        client = client_returning(response(422, "fast-forward refused"))
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch("feature_coder.gitio.httpx.AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(GitHubHardError) as raised:
+                await _rest("PATCH", "/repos/acme/repo/git/refs/heads/main")
+
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertEqual(raised.exception.body_excerpt, "fast-forward refused")
+        self.assertIn("422", str(raised.exception))
+        self.assertIn("fast-forward refused", str(raised.exception))
+
+    async def test_5xx_raises_infra_error_with_status_and_excerpt(self) -> None:
+        client = client_returning(response(503, "unavailable"))
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch("feature_coder.gitio.httpx.AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(GitHubInfraError) as raised:
+                await _rest("GET", "/repos/acme/repo")
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(raised.exception.body_excerpt, "unavailable")
+
+    async def test_timeout_raises_infra_error(self) -> None:
+        client = client_returning(response(200, "unused"))
+        client.request = AsyncMock(
+            side_effect=httpx.ReadTimeout(
+                "slow",
+                request=httpx.Request("GET", "https://api.github.com/test"),
+            )
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch("feature_coder.gitio.httpx.AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(GitHubInfraError) as raised:
+                await _rest("GET", "/repos/acme/repo")
+
+        self.assertIsNone(raised.exception.status_code)
+        self.assertEqual(raised.exception.body_excerpt, "")
+
+    async def test_missing_token_fails_before_http(self) -> None:
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "fallback"}, clear=True),
+            patch("feature_coder.gitio.httpx.AsyncClient") as client_class,
+        ):
+            with self.assertRaises(MissingGitHubTokenError) as raised:
+                await _rest("GET", "/repos/acme/repo")
+
+        self.assertEqual(str(raised.exception), "GITHUB_TOKEN missing")
+        client_class.assert_not_called()
+
+    async def test_success_returns_response(self) -> None:
+        expected = response(200, "ok")
+        client = client_returning(expected)
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch("feature_coder.gitio.httpx.AsyncClient", return_value=client),
+        ):
+            actual = await _rest("GET", "/repos/acme/repo")
+
+        self.assertIs(actual, expected)
+
+
+class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
+    async def test_ensure_branch_reads_back_created_ref(self) -> None:
+        rest = AsyncMock(
+            side_effect=[
+                hard_error(404, "missing"),
+                ref_response("base-sha"),
+                json_response({"ref": "refs/heads/ticket/001-T4-a1"}),
+                ref_response("base-sha"),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            await gitio.ensure_branch("main", "ticket/001-T4-a1")
+
+        self.assertEqual(rest.await_count, 4)
+        self.assertEqual(rest.await_args_list[2].args[0], "POST")
+
+    async def test_fast_forward_refusal_is_hard_error(self) -> None:
+        rest = AsyncMock(side_effect=[ref_response("source-sha"), hard_error(422, "refused")])
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            with self.assertRaises(GitHubHardError) as raised:
+                await gitio.fast_forward("spec/001", "ticket/001-T4-a1")
+
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertEqual(rest.await_count, 2)
+
+    async def test_fast_forward_detects_target_sha_mismatch(self) -> None:
+        rest = AsyncMock(
+            side_effect=[
+                ref_response("source-sha"),
+                json_response({}),
+                ref_response("old-sha"),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            with self.assertRaises(GitHubVerificationError) as raised:
+                await gitio.fast_forward("spec/001", "ticket/001-T4-a1")
+
+        self.assertIn("source-sha", str(raised.exception))
+        self.assertIn("old-sha", str(raised.exception))
+
+    async def test_fast_forward_reads_back_expected_sha(self) -> None:
+        rest = AsyncMock(
+            side_effect=[
+                ref_response("source-sha"),
+                json_response({}),
+                ref_response("source-sha"),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            await gitio.fast_forward("spec/001", "ticket/001-T4-a1")
+
+        self.assertEqual(rest.await_count, 3)
+
+    async def test_write_text_reads_back_commit_head(self) -> None:
+        content = base64.b64encode(b"old content").decode()
+        rest = AsyncMock(
+            side_effect=[
+                json_response({"encoding": "base64", "content": content, "sha": "blob-sha"}),
+                json_response({"commit": {"sha": "commit-sha"}}),
+                ref_response("commit-sha"),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            result = await gitio.write_text(
+                "specs/001/tickets.md", "new content", "spec/001", "update"
+            )
+
+        self.assertEqual(result, "commit-sha")
+        self.assertEqual(rest.await_count, 3)
+
+    async def test_write_text_allows_expected_missing_file(self) -> None:
+        rest = AsyncMock(
+            side_effect=[
+                hard_error(404, "missing"),
+                json_response({"commit": {"sha": "commit-sha"}}),
+                ref_response("commit-sha"),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            result = await gitio.write_text("specs/001/new.md", "content", "spec/001", "create")
+
+        self.assertEqual(result, "commit-sha")
+        self.assertEqual(rest.await_count, 3)
+
+    async def test_open_pr_updates_existing_pr(self) -> None:
+        url = "https://github.com/Avelarian/fambank/pull/7"
+        rest = AsyncMock(
+            side_effect=[
+                json_response([{"number": 7, "html_url": url}]),
+                json_response({"number": 7, "html_url": url}),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            result = await gitio.open_pr("spec/001", "main", "title", "body")
+
+        self.assertEqual(result, url)
+        self.assertEqual(rest.await_count, 2)
+        self.assertEqual(rest.await_args_list[1].args[0], "PATCH")
+        self.assertTrue(rest.await_args_list[1].args[1].endswith("/pulls/7"))
+
+    async def test_open_pr_rejects_invalid_url(self) -> None:
+        rest = AsyncMock(
+            side_effect=[
+                json_response([]),
+                json_response({"number": 7, "html_url": ""}),
+            ]
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            with self.assertRaises(GitHubVerificationError):
+                await gitio.open_pr("spec/001", "main", "title", "body")
+
+    async def test_repo_url_contains_no_credentials(self) -> None:
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "secret-token"}):
+            self.assertEqual(gitio._repo_url(), "https://github.com/Avelarian/fambank.git")
+
+    async def test_sandbox_git_fallback_is_removed(self) -> None:
+        self.assertFalse(hasattr(gitio, "_run_git_script"))
+
+
+if __name__ == "__main__":
+    unittest.main()

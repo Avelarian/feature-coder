@@ -61,7 +61,7 @@ class TicketResult:
 @dataclass
 class SpecRunResult:
     spec_id: str
-    status: str  # "completed" | "blocked" | "capped"
+    status: str  # "completed" | "paused_max_tickets" | "blocked" | "capped"
     pr_url: str = ""
     tickets: list[TicketResult] = field(default_factory=list)
     total_cost_eur: float = 0.0
