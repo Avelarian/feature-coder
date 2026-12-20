@@ -29,7 +29,7 @@ from ..activities import (
     write_spec_file,
 )
 from ..constants import BASE_BRANCH
-from ..errors import is_infra_error
+from ..errors import is_infra_error, root_error
 from ..models import (
     AgentRunResult,
     CheckRun,
@@ -273,7 +273,8 @@ class FeatureCoderWorkflow:
             except Exception as error:
                 if not is_infra_error(error):
                     raise
-                await self._record_infra(f"{activity_name} {type(error).__name__}: {error}")
+                cause = root_error(error)
+                await self._record_infra(f"{activity_name} {type(cause).__name__}: {cause}")
                 continue
             reason = infra_result(result) if infra_result is not None else None
             if reason is None:

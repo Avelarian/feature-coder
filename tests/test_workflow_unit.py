@@ -44,11 +44,14 @@ class TestInfraRecording(unittest.IsolatedAsyncioTestCase):
             nonlocal calls
             calls += 1
             if calls == 1:
-                raise GitHubInfraError(
-                    "infra: GitHub 503: unavailable",
-                    status_code=503,
-                    body_excerpt="unavailable",
-                )
+                try:
+                    raise GitHubInfraError(
+                        "infra: GitHub 503: unavailable",
+                        status_code=503,
+                        body_excerpt="unavailable",
+                    )
+                except GitHubInfraError as error:
+                    raise RuntimeError("activity failed") from error
             return "ok"
 
         with (

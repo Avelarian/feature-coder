@@ -56,6 +56,13 @@ def _error_chain(error: BaseException) -> Iterator[BaseException]:
         current = cause
 
 
+def root_error(error: BaseException) -> BaseException:
+    root = error
+    for current in _error_chain(error):
+        root = current
+    return root
+
+
 def is_infra_error(error: BaseException) -> bool:
     for current in _error_chain(error):
         error_type = getattr(current, "type", None)
