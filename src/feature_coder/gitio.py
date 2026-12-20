@@ -473,7 +473,7 @@ async def run_agent_in_sandbox(
     spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
-    from .agent import build_coder_agent
+    from .agent import build_coder_agent, project_for_ticket
 
     class CoderOutput(BaseModel):
         commit_sha: str
@@ -488,7 +488,11 @@ async def run_agent_in_sandbox(
         "git config user.email 'feature-coder@mistral.ai'\n"
         "git config user.name 'feature-coder'\n"
     )
-    agent = build_coder_agent(fix_mode=attempt > 1, setup_script=setup, push_repo=True)
+    agent = build_coder_agent(
+        fix_mode=attempt > 1,
+        setup_script=setup,
+        project=project_for_ticket(ticket),
+    )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
     events: list[Any] = []
 
