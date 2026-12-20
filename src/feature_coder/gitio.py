@@ -469,24 +469,28 @@ def _cost_eur(tokens: int) -> float:
     return tokens * PRICE_EUR_PER_1M_TOKENS / 1_000_000.0
 
 
+class CoderFileChange(BaseModel):
+    path: str
+    content: str | None
+
+
+class CoderOutput(BaseModel):
+    changes: list[CoderFileChange]
+    report: str
+    questions: str = ""
+
+
 async def run_agent_in_sandbox(
     spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
     from .agent import build_coder_agent, project_for_ticket
 
-    class CoderOutput(BaseModel):
-        commit_sha: str
-        report: str
-        questions: str = ""
-
     setup = (
         "set -e\n"
         f"git clone --depth 1 --branch {branch} "
         f"{_repo_url()} /workspace/fambank\n"
         "cd /workspace/fambank\n"
-        "git config user.email 'feature-coder@mistral.ai'\n"
-        "git config user.name 'feature-coder'\n"
     )
     agent = build_coder_agent(
         fix_mode=attempt > 1,
@@ -499,17 +503,31 @@ async def run_agent_in_sandbox(
     async def on_event(event: Any) -> None:
         events.append(event)
 
+    idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
     with _agent_model_key():
-        result = await agent.run(prompt, output_type=CoderOutput, on_event=on_event)
-    output = getattr(result, "output", None)
-    if output is None or not isinstance(output, CoderOutput):
-        raise RuntimeError(f"coder agent did not return structured output: {result!r}")
-    return AgentRunResult(
-        commit_sha=output.commit_sha,
-        report=output.report,
-        questions=output.questions,
-        cost_eur=_cost_eur(_usage_total_tokens(events)),
-    )
+        result = await agent.run(
+            prompt,
+            output_type=CoderOutput,
+            on_event=on_event,
+            idempotency_key=idempotency_key,
+        )
+        try:
+            output = getattr(result, "output", None)
+            if not isinstance(output, CoderOutput):
+                raise RuntimeError(f"coder agent did not return structured output: {result!r}")
+            return AgentRunResult(
+                changes=tuple(
+                    FileChange(path=change.path, content=change.content)
+                    for change in output.changes
+                ),
+                report=output.report,
+                questions=output.questions,
+                cost_eur=_cost_eur(_usage_total_tokens(events)),
+            )
+        finally:
+            session_id = getattr(result, "session_id", None)
+            if isinstance(session_id, str) and session_id:
+                await agent.session(session_id).cancel()
 
 
 def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str) -> str:
@@ -532,10 +550,15 @@ Scope (touch only these areas): {ticket.scope}
 Rules:
 - TDD: write a failing test first, then make it pass, then refactor.
 - Never modify protected paths: {", ".join(PROTECTED_PATHS)}.
-- Never push to the default branch. Commit and push on {branch} only.
-- If the ticket is ambiguous, write your questions to specs/{spec.spec_id}/questions.md.
+- Do not commit or push. The worker validates and writes your returned changes.
+- The sandbox has no Postgres. Run available formatting, linting, and database-free tests;
+  CI judges the full required suite.
+- If the ticket is ambiguous, return your questions in the questions field instead of adding
+  questions.md to the changes.
 {fix_section}
-When done, commit and push {branch}, then answer with the CoderOutput JSON:
-commit_sha = full HEAD commit SHA, report = what you did and test results,
-questions = content of questions.md if you wrote one, else "".
+When done, answer with the CoderOutput JSON:
+changes = every created or modified file with its full UTF-8 content, and every
+  deleted file with null content; omit unchanged files.
+report = what you did and the test results,
+questions = your questions for the user, else "".
 """

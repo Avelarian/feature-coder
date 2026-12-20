@@ -31,10 +31,11 @@ class FileChange:
 
 @dataclass(frozen=True)
 class AgentRunResult:
-    commit_sha: str
     report: str
     questions: str
     cost_eur: float
+    changes: tuple[FileChange, ...] = ()
+    commit_sha: str = ""
 
 
 @dataclass(frozen=True)
