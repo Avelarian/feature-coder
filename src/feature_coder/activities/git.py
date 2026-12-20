@@ -8,6 +8,13 @@ from .heartbeat import heartbeat_activity
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def check_github_token_activity() -> None:
+    from .. import gitio
+
+    await gitio.check_github_token()
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def ensure_branch_activity(base: str, branch: str) -> None:
     from .. import gitio
 

@@ -24,6 +24,12 @@ class Ticket:
 
 
 @dataclass(frozen=True)
+class FileChange:
+    path: str
+    content: str | None
+
+
+@dataclass(frozen=True)
 class AgentRunResult:
     commit_sha: str
     report: str

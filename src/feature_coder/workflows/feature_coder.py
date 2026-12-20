@@ -16,6 +16,7 @@ from typing_extensions import TypedDict
 
 from .. import decisions, parsing
 from ..activities import (
+    check_github_token_activity,
     commit_sha,
     ensure_branch_activity,
     fast_forward_activity,
@@ -90,6 +91,7 @@ class FeatureCoderWorkflow:
         result = SpecRunResult(spec_id=spec_id, status="completed")
         self._status = "running"
         self._infra_backoff_base_seconds = infra_backoff_base_seconds
+        await self._call(check_github_token_activity)
         spec = await self._call(load_spec, spec_id)
         spec_branch = f"spec/{spec_id}"
         await self._call(ensure_branch_activity, BASE_BRANCH, spec_branch)
