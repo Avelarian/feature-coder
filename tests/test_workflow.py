@@ -13,11 +13,12 @@ from typing import Any
 from mistralai.workflows import prepare_workflows
 from mistralai.workflows.core.sandbox import get_sandbox_restrictions
 from mistralai.workflows.testing.test_worker import get_internal_activities
+from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
-from feature_coder.errors import InfraError
+from feature_coder.errors import GitHubHardError, GitHubInfraError, InfraError
 from feature_coder.models import AgentRunResult, CheckRun, Spec, SpecRunResult, Ticket
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
@@ -107,6 +108,7 @@ class FakeBackend:
         self.integrated = integrated or set()
         self.tickets_md = tickets_md
         self.prs: dict[str, str] = {}
+        self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
         self.written: dict[str, str] = {}
         self._check_idx = 0
@@ -230,6 +232,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     @act
     async def open_pr_activity(head: str, base: str, title: str, body: str) -> str:
         backend.calls.append(f"open_pr:{head}")
+        backend.pr_bodies[head] = body
         if head not in backend.prs:
             backend.prs[head] = f"https://github.com/x/y/pull/{len(backend.prs) + 1}"
         return backend.prs[head]
@@ -255,6 +258,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         backend: FakeBackend,
         workflow_id: str,
         cap_eur: float = 2.0,
+        max_tickets: int | None = None,
         infra_backoff_base_seconds: int | None = None,
         signal_after_start: Any = None,
     ) -> SpecRunResult:
@@ -275,6 +279,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                     ):
                         wf_cls: Any = prepared[0]
                         input_data: dict[str, Any] = {"spec_id": "001", "cap_eur": cap_eur}
+                        if max_tickets is not None:
+                            input_data["max_tickets"] = max_tickets
                         if infra_backoff_base_seconds is not None:
                             input_data["infra_backoff_base_seconds"] = infra_backoff_base_seconds
                         handle: Any = await client.start_workflow(
@@ -346,7 +352,11 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_infra_failure_then_recovery_preserves_attempt(self) -> None:
         backend = FakeBackend(
             run_infra_plan=[
-                RuntimeError("GitHub 503: unavailable"),
+                GitHubInfraError(
+                    "infra: GitHub 503: unavailable",
+                    status_code=503,
+                    body_excerpt="unavailable",
+                ),
                 RuntimeError("SandboxProxyInitialSetupError: Koyeb 500"),
                 RuntimeError("sandbox 500: unavailable"),
             ]
@@ -358,6 +368,35 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tickets[0].attempts, 1)
         self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 4)
         self.assertNotIn("run_ticket:T1:a2", backend.calls)
+
+    async def test_4xx_stops_run_without_retry(self) -> None:
+        backend = FakeBackend(
+            run_infra_plan=[
+                GitHubHardError(
+                    "GitHub PATCH /refs failed with 422: fast-forward refused",
+                    status_code=422,
+                    body_excerpt="fast-forward refused",
+                )
+            ]
+        )
+
+        with self.assertRaises(WorkflowFailureError) as raised:
+            await self._run_workflow(
+                backend,
+                "wf-hard-error",
+                signal_after_start=lambda h: h.signal("tickets_approved"),
+            )
+
+        messages: list[str] = []
+        current: BaseException | None = raised.exception
+        while current is not None:
+            messages.append(str(current))
+            current = current.__cause__
+        error_text = "\n".join(messages)
+        self.assertIn("422", error_text)
+        self.assertIn("fast-forward refused", error_text)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 1)
+        self.assertNotIn("open_pr:spec/001", backend.calls)
 
     async def test_five_infra_failures_pause_then_resume(self) -> None:
         backend = FakeBackend(run_infra_plan=[InfraError("infra: sandbox 500") for _ in range(5)])
@@ -438,6 +477,41 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         model_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
         self.assertEqual(sorted(c.split(":")[1] for c in model_calls), ["T4", "T5", "T6", "T7"])
         self.assertEqual([t.ticket_id for t in result.tickets], ["T4", "T5", "T6", "T7"])
+
+    async def test_max_tickets_pauses_after_one_new_integration(self) -> None:
+        backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
+
+        result = await self._run_workflow(
+            backend,
+            "wf-max-one",
+            max_tickets=1,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "paused_max_tickets")
+        self.assertEqual([ticket.ticket_id for ticket in result.tickets], ["T4"])
+        model_calls = [call for call in backend.calls if call.startswith("run_ticket:")]
+        self.assertEqual(model_calls, ["run_ticket:T4:a1"])
+        self.assertTrue(result.pr_url.startswith("https://"))
+        self.assertIn("open_pr:spec/001", backend.calls)
+        self.assertIn("paused_max_tickets", backend.pr_bodies["spec/001"])
+        self.assertIn("Total cost: EUR 0.1000", backend.pr_bodies["spec/001"])
+
+    async def test_max_tickets_pauses_after_two_new_integrations(self) -> None:
+        backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
+
+        result = await self._run_workflow(
+            backend,
+            "wf-max-two",
+            max_tickets=2,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "paused_max_tickets")
+        self.assertEqual([ticket.ticket_id for ticket in result.tickets], ["T4", "T5"])
+        model_calls = [call for call in backend.calls if call.startswith("run_ticket:")]
+        self.assertEqual(model_calls, ["run_ticket:T4:a1", "run_ticket:T5:a1"])
+        self.assertNotIn("run_ticket:T6:a1", backend.calls)
 
     async def test_frontend_is_required_from_t6(self) -> None:
         backend = FakeBackend(

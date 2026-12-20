@@ -1,7 +1,9 @@
 import unittest
 from datetime import UTC, datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+from feature_coder import decisions
+from feature_coder.errors import GitHubInfraError
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 
@@ -30,7 +32,52 @@ class TestTicketDeadline(unittest.IsolatedAsyncioTestCase):
             result = await workflow._call(activity)
 
         self.assertEqual(result, "ok")
-        self.assertEqual(calls, ["per-ticket timeout", "activity"])
+        self.assertEqual(calls, ["activity TimeoutError: per-ticket timeout", "activity"])
+
+
+class TestInfraRecording(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_record_has_activity_type_retry_and_delay(self) -> None:
+        workflow = FeatureCoderWorkflow()
+        calls = 0
+
+        async def activity() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise GitHubInfraError(
+                    "infra: GitHub 503: unavailable",
+                    status_code=503,
+                    body_excerpt="unavailable",
+                )
+            return "ok"
+
+        with (
+            patch(
+                "feature_coder.workflows.feature_coder.workflows.workflow.now",
+                return_value=datetime(2021, 1, 1, tzinfo=UTC),
+            ),
+            patch(
+                "feature_coder.workflows.feature_coder.workflows.workflow.sleep",
+                new_callable=AsyncMock,
+            ) as sleep,
+            patch("feature_coder.workflows.feature_coder.logger", create=True) as logger,
+        ):
+            result = await workflow._call(activity)
+
+        self.assertEqual(result, "ok")
+        note = workflow._infra_notes[0]
+        self.assertIn("activity", note)
+        self.assertIn("GitHubInfraError", note)
+        self.assertIn("retry=1", note)
+        self.assertIn("delay=5s", note)
+        sleep.assert_awaited_once_with(5)
+        logger.warning.assert_called_once()
+
+
+class TestMaxTicketsInput(unittest.TestCase):
+    def test_zero_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "max_tickets must be positive"):
+            decisions.validate_max_tickets(0)
 
 
 if __name__ == "__main__":
