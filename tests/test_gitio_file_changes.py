@@ -242,6 +242,18 @@ class TestAtomicFileChanges(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake.commits), commit_count)
         self.assertEqual(fake.ref_updates, 1)
 
+    async def test_same_attempt_key_with_different_content_is_rejected(self) -> None:
+        fake = FakeGitHub()
+        first = await write_changes(fake, [FileChange("backend/src/main.rs", "first")])
+        commit_count = len(fake.commits)
+
+        with self.assertRaisesRegex(GitHubVerificationError, "idempotency key"):
+            await write_changes(fake, [FileChange("backend/src/main.rs", "different")])
+
+        self.assertEqual(fake.head_sha, first)
+        self.assertEqual(len(fake.commits), commit_count)
+        self.assertEqual(fake.ref_updates, 1)
+
     async def test_refused_fast_forward_is_a_hard_error_and_is_not_forced(self) -> None:
         fake = FakeGitHub()
         fake.concurrent_head = "other-commit"

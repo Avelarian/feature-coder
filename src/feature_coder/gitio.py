@@ -130,6 +130,14 @@ def _commit_tree_sha(response: httpx.Response) -> str:
     return sha
 
 
+def _commit_message(response: httpx.Response) -> str:
+    payload: Any = response.json()
+    message = payload.get("message")
+    if not isinstance(message, str):
+        raise GitHubVerificationError("GitHub commit response is missing message")
+    return message
+
+
 def _tree_entries(response: httpx.Response) -> dict[str, dict[str, Any]]:
     payload: Any = response.json()
     if payload.get("truncated") is True:
@@ -285,6 +293,12 @@ async def write_file_changes(
     new_tree_sha = _object_sha(new_tree, "tree")
     if new_tree_sha == base_tree_sha:
         return head_sha
+
+    key_line = f"Idempotency-Key: {idempotency_key}"
+    if key_line in _commit_message(commit).splitlines():
+        raise GitHubVerificationError(
+            f"idempotency key {idempotency_key} was already used with different changes"
+        )
 
     new_commit = await _rest(
         "POST",

@@ -21,9 +21,10 @@ back the ref and commit. The returned head SHA is the SHA GitHub actually
 reports, never one supplied by the agent.
 
 If the current head already has the resulting tree, the write is a no-op and
-returns that head. This makes retries idempotent per ticket and attempt. A
-concurrent head update or other refused fast-forward remains a hard error and
-is never forced.
+returns that head. This makes retries idempotent per ticket and attempt.
+Reusing an attempt's idempotency key with a different resulting tree is a hard
+failure. A concurrent head update or other refused fast-forward is also a hard
+error and is never forced.
 
 Atomicity applies to the visible branch ref. A failure after creating Git
 objects but before updating the ref can leave unreachable blobs, trees, or
