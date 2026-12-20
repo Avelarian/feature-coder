@@ -88,6 +88,21 @@ def _repo_url() -> str:
     return f"https://github.com/{TARGET_REPO}.git"
 
 
+async def check_github_token() -> None:
+    """Fail before model execution when the worker token is missing or rejected."""
+    _env_token()
+    try:
+        await _rest("GET", f"/repos/{TARGET_REPO}")
+    except GitHubHardError as error:
+        if error.status_code != 401:
+            raise
+        raise GitHubHardError(
+            "GITHUB_TOKEN expired, revoked, or invalid",
+            status_code=401,
+            body_excerpt=error.body_excerpt,
+        ) from error
+
+
 def _ref_sha(response: httpx.Response) -> str:
     payload: Any = response.json()
     sha = payload.get("object", {}).get("sha")

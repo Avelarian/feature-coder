@@ -100,11 +100,13 @@ class FakeBackend:
         check_plan: list[str] | None = None,
         runs_plan: list[list[CheckRun]] | None = None,
         run_infra_plan: list[Exception] | None = None,
+        token_error: Exception | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
         self.runs_plan = runs_plan
         self.run_infra_plan = list(run_infra_plan or [])
+        self.token_error = token_error
         self.questions = questions
         self.cost = cost
         self.integrated = integrated or set()
@@ -136,6 +138,12 @@ def make_activities(backend: FakeBackend) -> list[Any]:
 
     def act(fn: F) -> F:
         return temporalio.activity.defn(name=fn.__name__)(fn)
+
+    @act
+    async def check_github_token_activity() -> None:
+        backend.calls.append("check_github_token")
+        if backend.token_error is not None:
+            raise backend.token_error
 
     @act
     async def load_spec(spec_id: str) -> Spec:
@@ -245,6 +253,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         return backend.prs[head]
 
     return [
+        check_github_token_activity,
         load_spec,
         draft_tickets,
         read_tickets,
@@ -333,6 +342,27 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(t.status == "green" and t.attempts == 1 for t in result.tickets))
         self.assertTrue(result.pr_url.startswith("https://"))
         self.assertIn("open_pr:spec/001", backend.calls)
+        self.assertEqual(backend.calls[0], "check_github_token")
+
+    async def test_token_preflight_failure_stops_before_other_io(self) -> None:
+        backend = FakeBackend(
+            token_error=GitHubHardError(
+                "GITHUB_TOKEN expired, revoked, or invalid",
+                status_code=401,
+                body_excerpt="Bad credentials",
+            )
+        )
+
+        with self.assertRaises(WorkflowFailureError) as raised:
+            await self._run_workflow(backend, "wf-token-preflight")
+
+        self.assertEqual(backend.calls, ["check_github_token"])
+        messages: list[str] = []
+        current: BaseException | None = raised.exception
+        while current is not None:
+            messages.append(str(current))
+            current = current.__cause__
+        self.assertIn("GITHUB_TOKEN expired, revoked, or invalid", "\n".join(messages))
 
     async def test_red_non_required_check_is_reported_and_ignored(self) -> None:
         backend = FakeBackend(

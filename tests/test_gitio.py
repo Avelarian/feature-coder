@@ -131,6 +131,53 @@ class TestRest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(actual, expected)
 
 
+class TestTokenPreflight(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_token_fails_before_http(self) -> None:
+        rest = AsyncMock()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(gitio, "_rest", rest),
+        ):
+            with self.assertRaisesRegex(MissingGitHubTokenError, "GITHUB_TOKEN missing"):
+                await gitio.check_github_token()
+
+        rest.assert_not_called()
+
+    async def test_rejected_token_has_clear_hard_error(self) -> None:
+        rest = AsyncMock(side_effect=hard_error(401, "Bad credentials"))
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            with self.assertRaises(GitHubHardError) as raised:
+                await gitio.check_github_token()
+
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertIn("GITHUB_TOKEN expired, revoked, or invalid", str(raised.exception))
+
+    async def test_other_client_errors_are_not_relabelled_as_token_expiry(self) -> None:
+        rest = AsyncMock(side_effect=hard_error(403, "Forbidden"))
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            with self.assertRaises(GitHubHardError) as raised:
+                await gitio.check_github_token()
+
+        self.assertEqual(raised.exception.status_code, 403)
+        self.assertNotIn("expired", str(raised.exception))
+
+    async def test_valid_token_checks_the_target_repository(self) -> None:
+        rest = AsyncMock(return_value=json_response({"full_name": "Avelarian/fambank"}))
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            await gitio.check_github_token()
+
+        rest.assert_awaited_once_with("GET", "/repos/Avelarian/fambank")
+
+
 class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
     async def test_ensure_branch_reads_back_created_ref(self) -> None:
         rest = AsyncMock(

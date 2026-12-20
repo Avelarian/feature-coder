@@ -3,6 +3,7 @@
 from .checks import commit_sha, poll_checks, protected_check
 from .coding import run_ticket
 from .git import (
+    check_github_token_activity,
     ensure_branch_activity,
     fast_forward_activity,
     open_pr_activity,
@@ -12,6 +13,7 @@ from .git import (
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
 
 __all__ = [
+    "check_github_token_activity",
     "commit_sha",
     "draft_tickets",
     "ensure_branch_activity",
