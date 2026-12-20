@@ -39,12 +39,7 @@ def infra_backoff_seconds(
 
 
 def required_checks(ticket: Ticket) -> tuple[str, ...]:
-    if ticket.checks is not None:
-        return ticket.checks
-    suffix = ticket.id.removeprefix("T")
-    if suffix.isdigit() and int(suffix) >= 6:
-        return ("backend", "frontend")
-    return ("backend",)
+    return ticket.checks if ticket.checks is not None else ("backend",)
 
 
 def evaluate_checks(runs: Sequence[CheckRun], required: tuple[str, ...]) -> CheckStatus:

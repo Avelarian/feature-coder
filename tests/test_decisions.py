@@ -92,14 +92,17 @@ class TestInfraBackoff(unittest.TestCase):
 
 
 class TestRequiredChecks(unittest.TestCase):
-    def test_defaults_by_ticket_number(self) -> None:
+    def test_defaults_to_backend_regardless_of_ticket_number(self) -> None:
         self.assertEqual(required_checks(t("T1")), ("backend",))
         self.assertEqual(required_checks(t("T5")), ("backend",))
-        self.assertEqual(required_checks(t("T6")), ("backend", "frontend"))
-        self.assertEqual(required_checks(t("T7")), ("backend", "frontend"))
+        self.assertEqual(required_checks(t("T6")), ("backend",))
+        self.assertEqual(required_checks(t("T7")), ("backend",))
 
     def test_explicit_checks_override_defaults(self) -> None:
         self.assertEqual(required_checks(t("T1", checks=("frontend",))), ("frontend",))
+        self.assertEqual(
+            required_checks(t("T6", checks=("backend", "frontend"))), ("backend", "frontend")
+        )
         self.assertEqual(required_checks(t("T6", checks=())), ())
 
     def test_non_required_red_is_reported_and_ignored(self) -> None:

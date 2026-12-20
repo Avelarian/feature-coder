@@ -100,6 +100,21 @@ class TestParseTickets(unittest.TestCase):
         self.assertEqual(tickets[2].checks, ())
         self.assertEqual(parse_tickets(render_tickets_md("001", tickets)), tickets)
 
+    def test_scope_globs_and_done_when_roundtrip(self) -> None:
+        scope = "backend/src/adapters/http/transactions*.rs, backend/tests/transactions*.rs"
+        done_when = "Authenticated callers receive 201 and invalid JWTs receive 401."
+        text = TICKETS_MD.replace("src/repo only", scope).replace(
+            "- blocked_by: [T1]\n",
+            f"- blocked_by: [T1]\n- done_when: {done_when}\n",
+        )
+
+        tickets = parse_tickets(text)
+
+        self.assertEqual(tickets[1].scope, scope)
+        self.assertEqual(tickets[1].done_when, done_when)
+        self.assertEqual(tickets[0].done_when, "")
+        self.assertEqual(parse_tickets(render_tickets_md("001", tickets)), tickets)
+
     def test_no_sections_raises(self) -> None:
         with self.assertRaises(ParseError):
             parse_tickets('---\nspec_id: "001"\n---\n\n# nothing\n')

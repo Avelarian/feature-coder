@@ -9,7 +9,10 @@ from .models import Spec, Ticket
 _FRONT_MATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.DOTALL)
 _KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 _TICKET_HEAD_RE = re.compile(r"^##\s+(\S+)\s*:\s*(.+?)\s*$", re.MULTILINE)
-_FIELD_RE = re.compile(r"^\s*(?:-\s*)?(scope|blocked_by|checks)\s*:\s*(.+?)\s*$", re.MULTILINE)
+_FIELD_RE = re.compile(
+    r"^\s*(?:-\s*)?(scope|blocked_by|checks|done_when)\s*:\s*(.+?)\s*$",
+    re.MULTILINE,
+)
 
 
 class ParseError(ValueError):
@@ -79,6 +82,7 @@ def parse_tickets(text: str) -> list[Ticket]:
                 scope=fields["scope"],
                 blocked_by=_parse_list(fields.get("blocked_by", "")),
                 checks=_parse_list(fields["checks"]) if "checks" in fields else None,
+                done_when=fields.get("done_when", ""),
             )
         )
     ids = [t.id for t in tickets]
@@ -100,5 +104,7 @@ def render_tickets_md(spec_id: str, tickets: list[Ticket]) -> str:
         lines.append(f"- blocked_by: [{blocked}]")
         if t.checks is not None:
             lines.append(f"- checks: [{', '.join(t.checks)}]")
+        if t.done_when:
+            lines.append(f"- done_when: {t.done_when}")
         lines.append("")
     return "\n".join(lines)

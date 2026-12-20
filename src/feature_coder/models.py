@@ -20,6 +20,7 @@ class Ticket:
     scope: str
     blocked_by: tuple[str, ...] = ()
     checks: tuple[str, ...] | None = None
+    done_when: str = ""
 
 
 @dataclass(frozen=True)
