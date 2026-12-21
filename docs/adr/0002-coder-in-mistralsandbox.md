@@ -16,14 +16,20 @@ with a 30-minute CI timeout.
 
 ## Per-project images
 
-Tickets requiring `frontend` use `CODER_FRONTEND_SANDBOX_IMAGE`; all other
-tickets use `CODER_BACKEND_SANDBOX_IMAGE`. A missing selected setting fails
-before any model call. Thus backend tickets use the Rust image, while mixed
-backend/frontend tickets use the frontend image locally and CI judges backend.
+Tickets requiring `frontend` use the frontend image; all others use the backend
+image. The default references are code constants:
+`docker.io/library/rust:1-bookworm` and `docker.io/library/node:22-bookworm`.
+Plain environment variables `CODER_BACKEND_SANDBOX_IMAGE` and
+`CODER_FRONTEND_SANDBOX_IMAGE` override them; unset or empty values use the
+defaults. No Secrets Manager entries or registry setup are required.
 
-Both images are public, run as non-root `appuser`, and provide shell, `python3`,
-and git. The backend image adds Rust/Cargo, Rustfmt, and Clippy; the frontend
-image adds Node 22 and npm. Their Dockerfiles live under `sandbox/`.
+Backend setup runs `rustup component add rustfmt clippy` at sandbox start.
+Mixed backend/frontend tickets use the frontend image locally and CI judges
+backend. Tags are used instead of digests to keep the configuration simple.
+
+The Dockerfiles under `sandbox/` are retained but not wired into the runtime.
+Pre-built custom images are a deferred optimisation to reduce startup work;
+the current choice uses official images and needs no new infrastructure.
 
 The sandbox uses `Network.all()` for the first controlled run. The prompt states
 that no Postgres is available: the agent runs database-free checks and CI judges

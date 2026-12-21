@@ -52,19 +52,23 @@ still points to that SHA before updating the spec branch with `force: false`.
 
 ## Sandbox images
 
-Tickets requiring `frontend` use `CODER_FRONTEND_SANDBOX_IMAGE`; all others use
-`CODER_BACKEND_SANDBOX_IMAGE`. A missing selected setting fails before any model
-call. Mixed backend/frontend tickets use the frontend image locally and CI judges
-backend.
+Tickets requiring `frontend` use the frontend image; all others use the backend
+image. The defaults are code constants:
 
-The Dockerfiles are `sandbox/backend/Dockerfile` and
-`sandbox/frontend/Dockerfile`. Both images must be public and provide shell,
-`python3`, git, and a non-root `appuser` with a writable `/workspace`. Backend
-adds Rust/Cargo, Rustfmt, and Clippy; frontend adds Node 22 and npm.
+- Backend: `docker.io/library/rust:1-bookworm`, with
+  `rustup component add rustfmt clippy` in the sandbox setup script.
+- Frontend: `docker.io/library/node:22-bookworm`.
 
-Before deployment, build and publish both images and store their references in
-Studio Secrets Manager as `coder_backend_sandbox_image` and
-`coder_frontend_sandbox_image`, bound to the corresponding environment variables.
+Override them with the plain environment variables
+`CODER_BACKEND_SANDBOX_IMAGE` and `CODER_FRONTEND_SANDBOX_IMAGE`. Unset or empty
+values use the defaults. No Secrets Manager entries or registry setup are
+required. Mixed backend/frontend tickets use the frontend image locally and CI
+judges backend.
+
+The Dockerfiles under `sandbox/` are retained for later but are not wired into
+the runtime. Pre-built custom images are a deferred optimisation; the current
+choice uses official tagged images and avoids new infrastructure.
+
 The sandbox uses `Network.all()` for the first controlled run. It has no Postgres;
 the agent runs database-free checks and CI judges the full required suite.
 
