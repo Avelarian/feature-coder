@@ -7,10 +7,11 @@ import asyncio
 import mistralai.workflows as workflows
 
 from .workflows.feature_coder import FeatureCoderWorkflow
+from .workflows.filesystem_diagnostic import FilesystemDiagnosticWorkflow
 
 
 async def main() -> None:
-    await workflows.run_worker([FeatureCoderWorkflow])
+    await workflows.run_worker([FeatureCoderWorkflow, FilesystemDiagnosticWorkflow])
 
 
 if __name__ == "__main__":
