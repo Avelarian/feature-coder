@@ -32,5 +32,8 @@ ref update, and read-back of the actual head SHA. Same-tree retries are no-ops,
 and reusing an attempt key with a different tree is a hard failure.
 
 Agent calls and worker writes use separate idempotency keys per spec, ticket,
-and attempt. CI, protected-path checks, fast-forward, and ticket results all use
-the SHA returned by the worker, never one supplied by the agent.
+and attempt. Completed agent infrastructure failures advance an idempotency
+generation (`/i<n>`) because repeated keys replay the first result; `Running` and
+`Busy` retries keep the same key. The ticket branch and attempt number do not
+change. CI, protected-path checks, fast-forward, and ticket results all use the
+SHA returned by the worker, never one supplied by the agent.

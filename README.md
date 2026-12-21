@@ -30,8 +30,9 @@ that many integrations, the result status is `paused_max_tickets` and the spec
 PR is still created or updated. Omit it for no limit.
 
 Signals: `tickets_approved` (after tickets.md is approved on the spec branch),
-`answers` (payload: string) when the run pauses on `specs/<id>/questions.md`, and `resume`
-after `infra_unavailable`. The `get_status` query returns the current status.
+`answers` (payload: string) for spec ambiguities on `specs/<id>/questions.md`, and `resume`
+after `infra_unavailable`. Agent sandbox/tool failures use infrastructure backoff, never
+`questions.md` or `answers`. The `get_status` query returns the current status.
 
 ## GitHub access and failures
 

@@ -100,12 +100,14 @@ class FakeBackend:
         check_plan: list[str] | None = None,
         runs_plan: list[list[CheckRun]] | None = None,
         run_infra_plan: list[Exception] | None = None,
+        agent_infra_plan: list[str] | None = None,
         token_error: Exception | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
         self.runs_plan = runs_plan
         self.run_infra_plan = list(run_infra_plan or [])
+        self.agent_infra_plan = list(agent_infra_plan or [])
         self.token_error = token_error
         self.questions = questions
         self.cost = cost
@@ -119,6 +121,8 @@ class FakeBackend:
         self._check_idx = 0
         self._poll_idx = 0
         self._run_infra_idx = 0
+        self._agent_infra_idx = 0
+        self.run_generations: list[tuple[str, int]] = []
         self.infra_failed = asyncio.Event()
 
     def next_check(self) -> bool:
@@ -173,15 +177,33 @@ def make_activities(backend: FakeBackend) -> list[Any]:
 
     @act
     async def run_ticket(
-        spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
+        spec: Spec,
+        ticket: Ticket,
+        branch: str,
+        attempt: int,
+        fix_report: str,
+        idempotency_generation: int = 0,
     ) -> AgentRunResult:
         backend.calls.append(f"run_ticket:{ticket.id}:a{attempt}")
+        backend.run_generations.append((ticket.id, idempotency_generation))
         if backend._run_infra_idx < len(backend.run_infra_plan):
             error = backend.run_infra_plan[backend._run_infra_idx]
             backend._run_infra_idx += 1
             if backend._run_infra_idx == len(backend.run_infra_plan):
                 backend.infra_failed.set()
             raise error
+        if backend._agent_infra_idx < len(backend.agent_infra_plan):
+            message = backend.agent_infra_plan[backend._agent_infra_idx]
+            backend._agent_infra_idx += 1
+            if backend._agent_infra_idx == len(backend.agent_infra_plan):
+                backend.infra_failed.set()
+            return AgentRunResult(
+                changes=(FileChange(path="src/ignored.rs", content="must not be written"),),
+                report=message,
+                questions="this must not become a spec question",
+                cost_eur=backend.cost,
+                infrastructure_error=message,
+            )
         return AgentRunResult(
             changes=(FileChange(path=f"src/{ticket.id}.rs", content="code"),),
             report="did the thing",
@@ -497,6 +519,71 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tickets[0].attempts, 1)
         self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 6)
         self.assertNotIn("run_ticket:T1:a2", backend.calls)
+        self.assertEqual(
+            [generation for ticket, generation in backend.run_generations if ticket == "T1"],
+            [0, 0, 0, 0, 0, 0],
+        )
+
+    async def test_agent_infra_failures_pause_without_questions_or_attempt(self) -> None:
+        backend = FakeBackend(agent_infra_plan=["file_system unavailable" for _ in range(5)])
+        statuses: list[str] = []
+
+        async def signals(handle: Any) -> None:
+            await handle.signal("tickets_approved")
+            await asyncio.wait_for(backend.infra_failed.wait(), timeout=10)
+            for _ in range(20):
+                status = await handle.query("get_status")
+                statuses.append(status)
+                if status == "infra_unavailable":
+                    break
+                await asyncio.sleep(0.05)
+            await handle.signal("resume")
+
+        result = await self._run_workflow(
+            backend,
+            "wf-agent-infra-resume",
+            infra_backoff_base_seconds=0,
+            signal_after_start=signals,
+        )
+
+        self.assertIn("infra_unavailable", statuses)
+        self.assertEqual(result.tickets[0].attempts, 1)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 6)
+        self.assertNotIn("run_ticket:T1:a2", backend.calls)
+        self.assertEqual(
+            [generation for ticket, generation in backend.run_generations if ticket == "T1"],
+            [0, 1, 2, 3, 4, 5],
+        )
+        self.assertNotIn("questions.md", backend.written)
+        self.assertAlmostEqual(result.tickets[0].cost_eur, 0.6)
+        self.assertAlmostEqual(result.total_cost_eur, 0.7)
+
+    async def test_agent_infra_cost_enforces_cap(self) -> None:
+        backend = FakeBackend(
+            agent_infra_plan=["file_system unavailable" for _ in range(5)],
+            cost=0.5,
+        )
+
+        result = await self._run_workflow(
+            backend,
+            "wf-agent-infra-cap",
+            cap_eur=1.0,
+            infra_backoff_base_seconds=0,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "capped")
+        self.assertAlmostEqual(result.total_cost_eur, 1.0)
+        self.assertEqual(result.tickets[0].attempts, 0)
+        self.assertAlmostEqual(result.tickets[0].cost_eur, 1.0)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 2)
+        self.assertEqual(
+            [generation for ticket, generation in backend.run_generations if ticket == "T1"],
+            [0, 1],
+        )
+        self.assertFalse(any(call.startswith("write_changes:") for call in backend.calls))
+        self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
+        self.assertNotIn("questions.md", backend.written)
 
     async def test_fail_fix_then_green(self) -> None:
         backend = FakeBackend(check_plan=["red", "red", "green"])

@@ -35,6 +35,7 @@ class AgentRunResult:
     report: str
     questions: str
     cost_eur: float
+    infrastructure_error: str = ""
 
 
 @dataclass(frozen=True)

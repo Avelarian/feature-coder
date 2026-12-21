@@ -484,14 +484,34 @@ class CoderFileChange(BaseModel):
     content: str | None
 
 
+_AGENT_INFRA_ERROR_CODES = frozenset(
+    {
+        "capability_execution_failed",
+        "capability_unavailable",
+        "sandbox_helper_failed",
+        "sandbox_lost",
+        "session_failed",
+        "tool_execution_interrupted",
+        "tool_execution_unavailable",
+        "tool_timeout",
+    }
+)
+
+
 class CoderOutput(BaseModel):
     changes: list[CoderFileChange]
     report: str
     questions: str = ""
+    infrastructure_error: str = ""
 
 
 async def run_agent_in_sandbox(
-    spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
+    spec: Spec,
+    ticket: Ticket,
+    branch: str,
+    attempt: int,
+    fix_report: str,
+    idempotency_generation: int = 0,
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
     from mistralai import agents
@@ -519,6 +539,8 @@ async def run_agent_in_sandbox(
         events.append(event)
 
     idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
+    if idempotency_generation:
+        idempotency_key += f"/i{idempotency_generation}"
     with _agent_model_key():
         result = await agent.run(
             prompt,
@@ -529,9 +551,30 @@ async def run_agent_in_sandbox(
         if isinstance(result, (agents.Busy, agents.Running)):
             raise InfraError("infra: coder turn is still running")
         try:
+            cost_eur = _cost_eur(_usage_total_tokens(events))
+            if isinstance(result, agents.Failed):
+                error = result.error
+                message = f"coder agent turn failed: {error.message}"
+                if error.retryable or error.code in _AGENT_INFRA_ERROR_CODES:
+                    return AgentRunResult(
+                        changes=(),
+                        report=message,
+                        questions="",
+                        cost_eur=cost_eur,
+                        infrastructure_error=message,
+                    )
+                raise RuntimeError(message)
             output = getattr(result, "output", None)
             if not isinstance(output, CoderOutput):
                 raise RuntimeError(f"coder agent did not return structured output: {result!r}")
+            if output.infrastructure_error.strip():
+                return AgentRunResult(
+                    changes=(),
+                    report=output.report,
+                    questions="",
+                    cost_eur=cost_eur,
+                    infrastructure_error=output.infrastructure_error.strip(),
+                )
             return AgentRunResult(
                 changes=tuple(
                     FileChange(path=change.path, content=change.content)
@@ -539,7 +582,7 @@ async def run_agent_in_sandbox(
                 ),
                 report=output.report,
                 questions=output.questions,
-                cost_eur=_cost_eur(_usage_total_tokens(events)),
+                cost_eur=cost_eur,
             )
         finally:
             session_id = getattr(result, "session_id", None)
@@ -570,12 +613,13 @@ Rules:
 - Do not commit or push. The worker validates and writes your returned changes.
 - The sandbox has no Postgres. Run available formatting, linting, and database-free tests;
   CI judges the full required suite.
-- If the ticket is ambiguous, return your questions in the questions field instead of adding
-  questions.md to the changes.
+- questions is only for spec ambiguities. For sandbox or tool infrastructure failures,
+  use infrastructure_error instead of questions; never add questions.md to the changes.
 {fix_section}
 When done, answer with the CoderOutput JSON:
 changes = every created or modified file with its full UTF-8 content, and every
   deleted file with null content; omit unchanged files.
 report = what you did and the test results,
-questions = your questions for the user, else "".
+questions = spec ambiguity questions for the user, else "".
+infrastructure_error = sandbox or tool infrastructure failure details, else "".
 """
