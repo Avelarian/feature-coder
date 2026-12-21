@@ -31,7 +31,7 @@ class FileChange:
 
 @dataclass(frozen=True)
 class AgentRunResult:
-    commit_sha: str
+    changes: tuple[FileChange, ...]
     report: str
     questions: str
     cost_eur: float

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from ..models import FileChange
 from .heartbeat import heartbeat_activity
 
 
@@ -22,10 +23,33 @@ async def ensure_branch_activity(base: str, branch: str) -> None:
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
-async def fast_forward_activity(target_branch: str, source_branch: str) -> None:
+async def write_file_changes_activity(
+    branch: str,
+    changes: list[FileChange],
+    scope: str,
+    idempotency_key: str,
+    message: str,
+) -> str:
     from .. import gitio
 
-    await gitio.fast_forward(target_branch, source_branch)
+    return await gitio.write_file_changes(
+        branch,
+        changes,
+        scope=scope,
+        idempotency_key=idempotency_key,
+        message=message,
+    )
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def fast_forward_activity(
+    target_branch: str,
+    source_branch: str,
+    expected_sha: str | None = None,
+) -> None:
+    from .. import gitio
+
+    await gitio.fast_forward(target_branch, source_branch, expected_sha)
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))

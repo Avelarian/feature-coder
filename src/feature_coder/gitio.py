@@ -1,8 +1,8 @@
 """GitHub REST I/O and coding-agent sandbox runs.
 
 Worker reads, writes, branch operations, and PR management use GitHub REST with
-`GITHUB_TOKEN`. The coding sandbox uses a public clone URL and GitHubBinding for
-its own clone/push; no credential is embedded in its setup script or prompt.
+`GITHUB_TOKEN`. The coding sandbox uses a public clone URL without push
+credentials; the agent returns file changes for the worker to validate and write.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from .errors import (
     GitHubHardError,
     GitHubInfraError,
     GitHubVerificationError,
+    InfraError,
     MissingGitHubTokenError,
 )
 from .file_changes import validate_file_changes
@@ -358,10 +359,19 @@ async def ensure_branch(base: str, branch: str) -> None:
         )
 
 
-async def fast_forward(target_branch: str, source_branch: str) -> None:
-    """Point target_branch at source_branch's head and verify the result."""
+async def fast_forward(
+    target_branch: str,
+    source_branch: str,
+    expected_sha: str | None = None,
+) -> None:
+    """Point target_branch at the verified source head and verify the result."""
     source = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{source_branch}")
-    expected_sha = _ref_sha(source)
+    source_sha = _ref_sha(source)
+    if expected_sha is not None and source_sha != expected_sha:
+        raise GitHubVerificationError(
+            f"fast-forward source {source_branch} points to {source_sha}, expected {expected_sha}"
+        )
+    expected_sha = source_sha
     await _rest(
         "PATCH",
         f"/repos/{TARGET_REPO}/git/refs/heads/{target_branch}",
@@ -469,43 +479,72 @@ def _cost_eur(tokens: int) -> float:
     return tokens * PRICE_EUR_PER_1M_TOKENS / 1_000_000.0
 
 
+class CoderFileChange(BaseModel):
+    path: str
+    content: str | None
+
+
+class CoderOutput(BaseModel):
+    changes: list[CoderFileChange]
+    report: str
+    questions: str = ""
+
+
 async def run_agent_in_sandbox(
     spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
-    from .agent import build_coder_agent
+    from mistralai import agents
 
-    class CoderOutput(BaseModel):
-        commit_sha: str
-        report: str
-        questions: str = ""
+    from .agent import build_coder_agent, project_for_ticket
 
+    project = project_for_ticket(ticket)
+    rust_setup = "rustup component add rustfmt clippy\n" if project == "backend" else ""
     setup = (
         "set -e\n"
+        f"{rust_setup}"
         f"git clone --depth 1 --branch {branch} "
         f"{_repo_url()} /workspace/fambank\n"
         "cd /workspace/fambank\n"
-        "git config user.email 'feature-coder@mistral.ai'\n"
-        "git config user.name 'feature-coder'\n"
     )
-    agent = build_coder_agent(fix_mode=attempt > 1, setup_script=setup, push_repo=True)
+    agent = build_coder_agent(
+        fix_mode=attempt > 1,
+        setup_script=setup,
+        project=project,
+    )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
     events: list[Any] = []
 
     async def on_event(event: Any) -> None:
         events.append(event)
 
+    idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
     with _agent_model_key():
-        result = await agent.run(prompt, output_type=CoderOutput, on_event=on_event)
-    output = getattr(result, "output", None)
-    if output is None or not isinstance(output, CoderOutput):
-        raise RuntimeError(f"coder agent did not return structured output: {result!r}")
-    return AgentRunResult(
-        commit_sha=output.commit_sha,
-        report=output.report,
-        questions=output.questions,
-        cost_eur=_cost_eur(_usage_total_tokens(events)),
-    )
+        result = await agent.run(
+            prompt,
+            output_type=CoderOutput,
+            on_event=on_event,
+            idempotency_key=idempotency_key,
+        )
+        if isinstance(result, (agents.Busy, agents.Running)):
+            raise InfraError("infra: coder turn is still running")
+        try:
+            output = getattr(result, "output", None)
+            if not isinstance(output, CoderOutput):
+                raise RuntimeError(f"coder agent did not return structured output: {result!r}")
+            return AgentRunResult(
+                changes=tuple(
+                    FileChange(path=change.path, content=change.content)
+                    for change in output.changes
+                ),
+                report=output.report,
+                questions=output.questions,
+                cost_eur=_cost_eur(_usage_total_tokens(events)),
+            )
+        finally:
+            session_id = getattr(result, "session_id", None)
+            if isinstance(session_id, str) and session_id:
+                await agent.session(session_id).cancel()
 
 
 def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str) -> str:
@@ -528,10 +567,15 @@ Scope (touch only these areas): {ticket.scope}
 Rules:
 - TDD: write a failing test first, then make it pass, then refactor.
 - Never modify protected paths: {", ".join(PROTECTED_PATHS)}.
-- Never push to the default branch. Commit and push on {branch} only.
-- If the ticket is ambiguous, write your questions to specs/{spec.spec_id}/questions.md.
+- Do not commit or push. The worker validates and writes your returned changes.
+- The sandbox has no Postgres. Run available formatting, linting, and database-free tests;
+  CI judges the full required suite.
+- If the ticket is ambiguous, return your questions in the questions field instead of adding
+  questions.md to the changes.
 {fix_section}
-When done, commit and push {branch}, then answer with the CoderOutput JSON:
-commit_sha = full HEAD commit SHA, report = what you did and test results,
-questions = content of questions.md if you wrote one, else "".
+When done, answer with the CoderOutput JSON:
+changes = every created or modified file with its full UTF-8 content, and every
+  deleted file with null content; omit unchanged files.
+report = what you did and the test results,
+questions = your questions for the user, else "".
 """

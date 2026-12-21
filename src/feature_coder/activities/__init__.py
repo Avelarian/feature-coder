@@ -9,6 +9,7 @@ from .git import (
     open_pr_activity,
     ticket_integrated,
     write_file_activity,
+    write_file_changes_activity,
 )
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
 
@@ -26,5 +27,6 @@ __all__ = [
     "run_ticket",
     "ticket_integrated",
     "write_file_activity",
+    "write_file_changes_activity",
     "write_spec_file",
 ]

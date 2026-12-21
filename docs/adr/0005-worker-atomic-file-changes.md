@@ -1,11 +1,11 @@
 # ADR 0005: worker-validated atomic file changes
 
-Status: accepted; PR 1 implements the primitives, with agent wiring planned for PR 2.
+Status: accepted; implemented in PR 1 and wired into the coding flow in PR 2.
 
-The coding agent's target contract is to return structured file changes and a
-report, not a commit SHA. It works on a public, read-only clone in a fresh,
-throwaway `MistralSandbox` and never pushes. The sandbox has no `GitHubBinding`
-and no GitHub PAT in its environment, prompts, or setup scripts.
+The coding agent returns structured file changes and a report, not a commit SHA.
+It works on a public clone without push credentials in a fresh, throwaway
+`MistralSandbox` and never pushes. The sandbox has no `GitHubBinding` and no
+GitHub PAT in its environment, prompts, or setup scripts.
 
 The worker validates the complete change set before any write. Paths must be
 normalized repository-relative UTF-8 paths within the ticket's scope globs.
@@ -30,6 +30,6 @@ Atomicity applies to the visible branch ref. A failure after creating Git
 objects but before updating the ref can leave unreachable blobs, trees, or
 commits, but cannot expose a partial file change on the branch.
 
-PR 1 adds these models, validation, and writer tests without changing the
-existing agent/workflow file-delivery path. PR 2 will wire the returned changes
-into the worker and remove the sandbox push instructions and binding.
+The workflow uses the worker-returned SHA for CI, protected-path checks,
+fast-forward, and ticket results. Fast-forward also verifies that the ticket
+branch still points to that SHA before updating the spec branch.

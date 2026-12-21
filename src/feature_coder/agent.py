@@ -6,44 +6,53 @@ import os
 
 from mistralai import agents
 
+from .models import Ticket
+
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "60"))
-SANDBOX_IMAGE = os.environ.get("CODER_SANDBOX_IMAGE", "")
-TARGET_REPO = os.environ.get("FAMBANK_REPO", "Avelarian/fambank")
+DEFAULT_BACKEND_SANDBOX_IMAGE = "docker.io/library/rust:1-bookworm"
+DEFAULT_FRONTEND_SANDBOX_IMAGE = "docker.io/library/node:22-bookworm"
 
 BASE_INSTRUCTIONS = """You are the coder agent of the feature-coder chain.
-You work in a throwaway MistralSandbox with a fresh clone of the target repo.
+You work in a throwaway MistralSandbox with a fresh public clone of the target repo.
 Implement exactly one ticket, test-driven, inside its declared scope.
-Commit and push on the ticket branch only. Never touch protected paths or the
-default branch. End your turn with the required JSON output (commit_sha, report,
-questions).
+Do not commit or push. Never touch protected paths or the default branch.
+Return complete file changes, a report, and any questions in the required JSON output.
 """
 
 FIX_MODE_INSTRUCTIONS = """
 A previous attempt failed the slice checks (cargo fmt/clippy/test or protected
 paths). Read the failure report in the prompt, fix the root cause with a failing
-test first, and commit and push the fix on the same branch.
+test first, and return the complete updated file changes.
 """
 
 
+def project_for_ticket(ticket: Ticket) -> str:
+    if ticket.checks is not None and "frontend" in ticket.checks:
+        return "frontend"
+    return "backend"
+
+
+def _image_for_project(project: str) -> str:
+    if project == "backend":
+        return os.environ.get("CODER_BACKEND_SANDBOX_IMAGE") or DEFAULT_BACKEND_SANDBOX_IMAGE
+    if project == "frontend":
+        return os.environ.get("CODER_FRONTEND_SANDBOX_IMAGE") or DEFAULT_FRONTEND_SANDBOX_IMAGE
+    raise ValueError(f"unknown sandbox project: {project}")
+
+
 def build_coder_agent(
-    fix_mode: bool = False, setup_script: str = "", push_repo: bool = False
+    fix_mode: bool = False,
+    setup_script: str = "",
+    project: str = "backend",
 ) -> agents.Agent:
     instructions = BASE_INSTRUCTIONS + (FIX_MODE_INSTRUCTIONS if fix_mode else "")
-    header_bindings = [agents.GitHubBinding(repos=(TARGET_REPO,))] if push_repo else []
-    if SANDBOX_IMAGE:
-        sandbox = agents.MistralSandbox(
-            image=SANDBOX_IMAGE,
-            network=agents.Network.all(),
-            setup_script=setup_script,
-            header_bindings=header_bindings,
-        )
-    else:
-        sandbox = agents.MistralSandbox(
-            network=agents.Network.all(),
-            setup_script=setup_script,
-            header_bindings=header_bindings,
-        )
+    sandbox = agents.MistralSandbox(
+        image=_image_for_project(project),
+        network=agents.Network.all(),
+        setup_script=setup_script,
+        header_bindings=(),
+    )
     return agents.Agent(
         model=CODER_MODEL,
         name="feature-coder-ticket",

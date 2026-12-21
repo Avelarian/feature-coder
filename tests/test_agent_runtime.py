@@ -1,0 +1,167 @@
+import unittest
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from mistralai import agents
+
+from feature_coder import gitio
+from feature_coder.errors import InfraError
+from feature_coder.gitio import CoderFileChange, CoderOutput
+from feature_coder.models import AgentRunResult, FileChange, Spec, Ticket
+
+SPEC = Spec(spec_id="001", title="Family bank", status="draft", body="Spec body")
+TICKET = Ticket(
+    id="T4",
+    title="POST transactions",
+    scope="backend/src/**",
+    checks=("backend",),
+    done_when="Authenticated callers receive 201.",
+)
+
+
+def make_agent(output: Any) -> tuple[MagicMock, MagicMock]:
+    result = MagicMock()
+    result.output = output
+    result.session_id = "session-1"
+    session = MagicMock()
+    session.cancel = AsyncMock()
+    agent = MagicMock()
+    agent.run = AsyncMock(return_value=result)
+    agent.session = MagicMock(return_value=session)
+    return agent, session
+
+
+async def call_runtime(
+    agent: MagicMock,
+    ticket: Ticket = TICKET,
+    attempt: int = 1,
+) -> tuple[AgentRunResult, MagicMock]:
+    with (
+        patch("feature_coder.agent.build_coder_agent", return_value=agent) as builder,
+        patch("feature_coder.gitio._agent_model_key"),
+    ):
+        result = await gitio.run_agent_in_sandbox(
+            SPEC,
+            ticket,
+            f"ticket/001-{ticket.id}-a{attempt}",
+            attempt,
+            "previous report" if attempt > 1 else "",
+        )
+    return result, builder
+
+
+class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
+    async def test_structured_changes_are_returned_without_a_commit_sha(self) -> None:
+        output = CoderOutput(
+            changes=[
+                CoderFileChange(path="backend/src/main.rs", content="fn main() {}\n"),
+                CoderFileChange(path="backend/src/old.rs", content=None),
+            ],
+            report="implemented",
+            questions="Need clarification?",
+        )
+        agent, session = make_agent(output)
+
+        result, builder = await call_runtime(agent)
+
+        self.assertEqual(
+            result.changes,
+            (
+                FileChange(path="backend/src/main.rs", content="fn main() {}\n"),
+                FileChange(path="backend/src/old.rs", content=None),
+            ),
+        )
+        self.assertEqual(result.report, "implemented")
+        self.assertEqual(result.questions, "Need clarification?")
+        self.assertEqual(result.cost_eur, 0.0)
+        self.assertFalse(hasattr(result, "commit_sha"))
+
+        run_kwargs = agent.run.await_args.kwargs
+        self.assertIs(run_kwargs["output_type"], CoderOutput)
+        self.assertEqual(
+            run_kwargs["idempotency_key"],
+            "feature-coder-agent/001/T4/a1",
+        )
+        builder_kwargs = builder.call_args.kwargs
+        self.assertEqual(builder_kwargs["project"], "backend")
+        self.assertFalse(builder_kwargs["fix_mode"])
+        setup = builder_kwargs["setup_script"]
+        self.assertIn("git clone --depth 1 --branch ticket/001-T4-a1", setup)
+        self.assertIn("https://github.com/Avelarian/fambank.git", setup)
+        self.assertIn("rustup component add rustfmt clippy", setup)
+        self.assertNotIn("git config", setup)
+
+        prompt = agent.run.await_args.args[0]
+        self.assertIn("Do not commit or push", prompt)
+        self.assertIn("full UTF-8 content", prompt)
+        self.assertIn("null", prompt)
+        self.assertIn("no Postgres", prompt)
+        self.assertIn("CI judges", prompt)
+        self.assertIn("Done when: Authenticated callers receive 201.", prompt)
+        agent.session.assert_called_once_with("session-1")
+        session.cancel.assert_awaited_once_with()
+
+    async def test_frontend_fix_attempt_uses_frontend_project_and_attempt_key(self) -> None:
+        ticket = Ticket(
+            id="T6",
+            title="Login",
+            scope="frontend/src/**",
+            checks=("backend", "frontend"),
+        )
+        agent, _ = make_agent(CoderOutput(changes=[], report="fixed"))
+
+        _, builder = await call_runtime(agent, ticket=ticket, attempt=2)
+
+        self.assertEqual(builder.call_args.kwargs["project"], "frontend")
+        self.assertNotIn("rustup", builder.call_args.kwargs["setup_script"])
+        self.assertTrue(builder.call_args.kwargs["fix_mode"])
+        self.assertEqual(
+            agent.run.await_args.kwargs["idempotency_key"],
+            "feature-coder-agent/001/T6/a2",
+        )
+        self.assertIn("previous report", agent.run.await_args.args[0])
+
+    async def test_running_turn_is_infra_and_is_not_cancelled(self) -> None:
+        agent, session = make_agent(None)
+        agent.run = AsyncMock(
+            return_value=agents.Running(
+                session_id="session-1",
+                turn_id="turn-1",
+                cursor="cursor",
+                text=None,
+            )
+        )
+
+        with self.assertRaisesRegex(InfraError, "still running"):
+            await call_runtime(agent)
+
+        agent.session.assert_not_called()
+        session.cancel.assert_not_called()
+
+    async def test_invalid_output_still_cancels_the_session(self) -> None:
+        agent, session = make_agent(None)
+
+        with self.assertRaisesRegex(RuntimeError, "structured output"):
+            await call_runtime(agent)
+
+        session.cancel.assert_awaited_once_with()
+
+    async def test_retry_uses_the_same_idempotency_key(self) -> None:
+        agent, session = make_agent(CoderOutput(changes=[], report="done"))
+
+        await call_runtime(agent, attempt=3)
+        await call_runtime(agent, attempt=3)
+
+        keys = [call.kwargs["idempotency_key"] for call in agent.run.await_args_list]
+        self.assertEqual(
+            keys,
+            [
+                "feature-coder-agent/001/T4/a3",
+                "feature-coder-agent/001/T4/a3",
+            ],
+        )
+        self.assertEqual(session.cancel.await_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

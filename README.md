@@ -41,9 +41,36 @@ errors with status and body excerpt. REST 5xx responses and timeouts are
 infrastructure errors and use backoff without consuming a coding attempt.
 Branch, file-write, and fast-forward results are read back and verified.
 
-The coding sandbox clones a public URL and uses `GitHubBinding` for its own
-clone/push. No PAT is embedded in its setup script or prompt, and worker Git
-operations have no sandbox fallback.
+The coding sandbox clones a public URL without push credentials. It has no
+`GitHubBinding` or GitHub PAT. The agent returns full UTF-8 file contents and
+null-content deletions, never a commit or push. The worker validates the complete
+change set and writes one atomic commit through the Git Data API.
+
+CI, protected-path checks, fast-forward, and ticket results use the actual head
+SHA returned by the worker. Fast-forward also verifies that the ticket branch
+still points to that SHA before updating the spec branch with `force: false`.
+
+## Sandbox images
+
+Tickets requiring `frontend` use the frontend image; all others use the backend
+image. The defaults are code constants:
+
+- Backend: `docker.io/library/rust:1-bookworm`, with
+  `rustup component add rustfmt clippy` in the sandbox setup script.
+- Frontend: `docker.io/library/node:22-bookworm`.
+
+Override them with the plain environment variables
+`CODER_BACKEND_SANDBOX_IMAGE` and `CODER_FRONTEND_SANDBOX_IMAGE`. Unset or empty
+values use the defaults. No Secrets Manager entries or registry setup are
+required. Mixed backend/frontend tickets use the frontend image locally and CI
+judges backend.
+
+The Dockerfiles under `sandbox/` are retained for later but are not wired into
+the runtime. Pre-built custom images are a deferred optimisation; the current
+choice uses official tagged images and avoids new infrastructure.
+
+The sandbox uses `Network.all()` for the first controlled run. It has no Postgres;
+the agent runs database-free checks and CI judges the full required suite.
 
 ## Ticket format, checks, and infrastructure
 
