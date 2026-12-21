@@ -88,6 +88,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         setup = builder_kwargs["setup_script"]
         self.assertIn("git clone --depth 1 --branch ticket/001-T4-a1", setup)
         self.assertIn("https://github.com/Avelarian/fambank.git", setup)
+        self.assertIn("rustup component add rustfmt clippy", setup)
         self.assertNotIn("git config", setup)
 
         prompt = agent.run.await_args.args[0]
@@ -112,6 +113,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         _, builder = await call_runtime(agent, ticket=ticket, attempt=2)
 
         self.assertEqual(builder.call_args.kwargs["project"], "frontend")
+        self.assertNotIn("rustup", builder.call_args.kwargs["setup_script"])
         self.assertTrue(builder.call_args.kwargs["fix_mode"])
         self.assertEqual(
             agent.run.await_args.kwargs["idempotency_key"],

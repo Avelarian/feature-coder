@@ -498,8 +498,11 @@ async def run_agent_in_sandbox(
 
     from .agent import build_coder_agent, project_for_ticket
 
+    project = project_for_ticket(ticket)
+    rust_setup = "rustup component add rustfmt clippy\n" if project == "backend" else ""
     setup = (
         "set -e\n"
+        f"{rust_setup}"
         f"git clone --depth 1 --branch {branch} "
         f"{_repo_url()} /workspace/fambank\n"
         "cd /workspace/fambank\n"
@@ -507,7 +510,7 @@ async def run_agent_in_sandbox(
     agent = build_coder_agent(
         fix_mode=attempt > 1,
         setup_script=setup,
-        project=project_for_ticket(ticket),
+        project=project,
     )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
     events: list[Any] = []

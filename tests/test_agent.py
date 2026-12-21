@@ -5,7 +5,8 @@ from unittest.mock import patch
 from mistralai import agents
 
 from feature_coder.agent import (
-    MissingSandboxImageError,
+    DEFAULT_BACKEND_SANDBOX_IMAGE,
+    DEFAULT_FRONTEND_SANDBOX_IMAGE,
     build_coder_agent,
     project_for_ticket,
 )
@@ -25,35 +26,52 @@ class TestCoderAgent(unittest.TestCase):
             "frontend",
         )
 
-    def test_backend_image_is_required(self) -> None:
+    def test_backend_uses_official_default_image(self) -> None:
         with (
-            patch("feature_coder.agent.BACKEND_SANDBOX_IMAGE", ""),
+            patch.dict(
+                os.environ,
+                {
+                    "CODER_BACKEND_SANDBOX_IMAGE": "",
+                    "CODER_FRONTEND_SANDBOX_IMAGE": "",
+                },
+            ),
             patch("feature_coder.agent.agents.MistralSandbox") as sandbox_class,
+            patch("feature_coder.agent.agents.Agent"),
         ):
-            with self.assertRaisesRegex(
-                MissingSandboxImageError,
-                "CODER_BACKEND_SANDBOX_IMAGE missing",
-            ):
-                build_coder_agent(project="backend")
+            build_coder_agent(project="backend")
 
-        sandbox_class.assert_not_called()
+        self.assertEqual(DEFAULT_BACKEND_SANDBOX_IMAGE, "docker.io/library/rust:1-bookworm")
+        self.assertEqual(
+            sandbox_class.call_args.kwargs["image"],
+            "docker.io/library/rust:1-bookworm",
+        )
 
-    def test_frontend_image_is_required(self) -> None:
+    def test_frontend_uses_official_default_image(self) -> None:
         with (
-            patch("feature_coder.agent.FRONTEND_SANDBOX_IMAGE", ""),
+            patch.dict(
+                os.environ,
+                {
+                    "CODER_BACKEND_SANDBOX_IMAGE": "",
+                    "CODER_FRONTEND_SANDBOX_IMAGE": "",
+                },
+            ),
             patch("feature_coder.agent.agents.MistralSandbox") as sandbox_class,
+            patch("feature_coder.agent.agents.Agent"),
         ):
-            with self.assertRaisesRegex(
-                MissingSandboxImageError,
-                "CODER_FRONTEND_SANDBOX_IMAGE missing",
-            ):
-                build_coder_agent(project="frontend")
+            build_coder_agent(project="frontend")
 
-        sandbox_class.assert_not_called()
+        self.assertEqual(DEFAULT_FRONTEND_SANDBOX_IMAGE, "docker.io/library/node:22-bookworm")
+        self.assertEqual(
+            sandbox_class.call_args.kwargs["image"],
+            "docker.io/library/node:22-bookworm",
+        )
 
-    def test_frontend_uses_its_own_public_image(self) -> None:
+    def test_frontend_image_env_overrides_default(self) -> None:
         with (
-            patch("feature_coder.agent.FRONTEND_SANDBOX_IMAGE", "docker.io/acme/frontend:1"),
+            patch.dict(
+                os.environ,
+                {"CODER_FRONTEND_SANDBOX_IMAGE": "docker.io/acme/frontend:1"},
+            ),
             patch("feature_coder.agent.agents.MistralSandbox") as sandbox_class,
             patch("feature_coder.agent.agents.Agent"),
         ):
@@ -67,8 +85,13 @@ class TestCoderAgent(unittest.TestCase):
     def test_no_binding_or_push_instructions_even_with_worker_token(self) -> None:
         setup = "git clone https://github.com/Avelarian/fambank.git /workspace/fambank"
         with (
-            patch.dict(os.environ, {"GITHUB_TOKEN": "secret-token"}),
-            patch("feature_coder.agent.BACKEND_SANDBOX_IMAGE", "docker.io/acme/backend:1"),
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_TOKEN": "secret-token",
+                    "CODER_BACKEND_SANDBOX_IMAGE": "docker.io/acme/backend:1",
+                },
+            ),
             patch("feature_coder.agent.agents.MistralSandbox") as sandbox_class,
             patch("feature_coder.agent.agents.Agent") as agent_class,
         ):

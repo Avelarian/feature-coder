@@ -10,8 +10,8 @@ from .models import Ticket
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "60"))
-BACKEND_SANDBOX_IMAGE = os.environ.get("CODER_BACKEND_SANDBOX_IMAGE", "")
-FRONTEND_SANDBOX_IMAGE = os.environ.get("CODER_FRONTEND_SANDBOX_IMAGE", "")
+DEFAULT_BACKEND_SANDBOX_IMAGE = "docker.io/library/rust:1-bookworm"
+DEFAULT_FRONTEND_SANDBOX_IMAGE = "docker.io/library/node:22-bookworm"
 
 BASE_INSTRUCTIONS = """You are the coder agent of the feature-coder chain.
 You work in a throwaway MistralSandbox with a fresh public clone of the target repo.
@@ -27,10 +27,6 @@ test first, and return the complete updated file changes.
 """
 
 
-class MissingSandboxImageError(RuntimeError):
-    pass
-
-
 def project_for_ticket(ticket: Ticket) -> str:
     if ticket.checks is not None and "frontend" in ticket.checks:
         return "frontend"
@@ -39,16 +35,10 @@ def project_for_ticket(ticket: Ticket) -> str:
 
 def _image_for_project(project: str) -> str:
     if project == "backend":
-        image = BACKEND_SANDBOX_IMAGE
-        env_var = "CODER_BACKEND_SANDBOX_IMAGE"
-    elif project == "frontend":
-        image = FRONTEND_SANDBOX_IMAGE
-        env_var = "CODER_FRONTEND_SANDBOX_IMAGE"
-    else:
-        raise ValueError(f"unknown sandbox project: {project}")
-    if not image:
-        raise MissingSandboxImageError(f"{env_var} missing")
-    return image
+        return os.environ.get("CODER_BACKEND_SANDBOX_IMAGE") or DEFAULT_BACKEND_SANDBOX_IMAGE
+    if project == "frontend":
+        return os.environ.get("CODER_FRONTEND_SANDBOX_IMAGE") or DEFAULT_FRONTEND_SANDBOX_IMAGE
+    raise ValueError(f"unknown sandbox project: {project}")
 
 
 def build_coder_agent(
