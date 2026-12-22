@@ -15,17 +15,25 @@ P = ParamSpec("P")
 T = TypeVar("T")
 
 
+def emit_heartbeat(details: Any) -> None:
+    try:
+        activity_heartbeat(details)
+    except RuntimeError as error:
+        if "Not in activity context" not in str(error):
+            raise
+
+
 async def heartbeat_await(  # noqa: UP047
     awaitable: Coroutine[Any, Any, T], details: Callable[[], Any]
 ) -> T:
     task = asyncio.create_task(awaitable)
     try:
-        activity_heartbeat(details())
+        emit_heartbeat(details())
         while True:
             done, _ = await asyncio.wait({task}, timeout=decisions.HEARTBEAT_INTERVAL_SECONDS)
             if task in done:
                 return await task
-            activity_heartbeat(details())
+            emit_heartbeat(details())
     finally:
         if not task.done():
             task.cancel()

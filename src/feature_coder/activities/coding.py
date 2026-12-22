@@ -5,12 +5,11 @@ from __future__ import annotations
 from datetime import timedelta
 
 import mistralai.workflows as workflows
-from mistralai.workflows import activity_heartbeat
 
 from .. import decisions
 from ..costing import UsageReporter, UsageSnapshot
 from ..models import AgentRunResult, Spec, Ticket
-from .heartbeat import heartbeat_await
+from .heartbeat import emit_heartbeat, heartbeat_await
 
 
 @workflows.activity(
@@ -34,7 +33,7 @@ async def run_ticket(
 
     def publish(snapshot: UsageSnapshot) -> None:
         del snapshot
-        activity_heartbeat(reporter.details())
+        emit_heartbeat(reporter.details())
 
     reporter = UsageReporter(
         CODER_MODEL,
