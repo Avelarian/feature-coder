@@ -12,6 +12,25 @@ CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "60"))
 DEFAULT_BACKEND_SANDBOX_IMAGE = "docker.io/library/rust:1-bookworm"
 DEFAULT_FRONTEND_SANDBOX_IMAGE = "docker.io/library/node:22-bookworm"
+SANDBOX_SETUP_TIMEOUT_SECONDS = 600
+SANDBOX_PYTHON_SETUP = (
+    "set -e\n"
+    "if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then\n"
+    "  export UV_PYTHON_INSTALL_MIRROR=https://github.com/astral-sh/"
+    "python-build-standalone/releases/download\n"
+    "  curl -fsSL https://github.com/astral-sh/uv/releases/download/0.13.13/"
+    "uv-installer.sh -o /tmp/uv-installer.sh\n"
+    "  (\n"
+    "    export XDG_BIN_HOME=/usr/local/bin\n"
+    "    export UV_NO_MODIFY_PATH=1\n"
+    "    export UV_DISABLE_UPDATE=1\n"
+    "    export INSTALLER_DOWNLOAD_URL=https://github.com/astral-sh/uv/releases/download/0.13.13\n"
+    "    sh /tmp/uv-installer.sh\n"
+    "  )\n"
+    "  uv python install 3.12.16 --no-config\n"
+    '  ln -sf "$(uv python find 3.12.16)" /usr/local/bin/python3\n'
+    "fi\n"
+)
 
 BASE_INSTRUCTIONS = """You are the coder agent of the feature-coder chain.
 You work in a throwaway MistralSandbox with a fresh public clone of the target repo.
@@ -51,7 +70,8 @@ def build_coder_agent(
     sandbox = agents.MistralSandbox(
         image=_image_for_project(project),
         network=agents.Network.all(),
-        setup_script=setup_script,
+        setup_script=SANDBOX_PYTHON_SETUP + setup_script,
+        setup_script_timeout_seconds=SANDBOX_SETUP_TIMEOUT_SECONDS,
         header_bindings=(),
     )
     return agents.Agent(
