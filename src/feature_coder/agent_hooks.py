@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -8,6 +10,8 @@ from mistralai.agents import hook as agent_hook
 from pydantic import PrivateAttr
 
 from .costing import UsageSnapshot, price_for_model
+
+logger = logging.getLogger(__name__)
 
 
 class UsageMeterHook(agents.Hook):
@@ -60,4 +64,82 @@ class UsageMeterHook(agents.Hook):
                 llm_calls=self.llm_calls,
                 missing_usage_calls=self.missing_usage_calls,
             )
+        )
+
+
+class SessionTracker:
+    def __init__(self) -> None:
+        self.session_id: str | None = None
+
+    def capture_context(self, ctx: agents.HookCallbackContext) -> None:
+        session_id = ctx.session.id
+        if isinstance(session_id, str) and session_id:
+            self.session_id = session_id
+
+    async def on_event(self, event: Any) -> None:
+        session_id = getattr(event, "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            self.session_id = session_id
+
+
+class SessionTrackerHook(agents.Hook):
+    _tracker: SessionTracker = PrivateAttr()
+
+    def __init__(self, tracker: SessionTracker, **data: Any) -> None:
+        super().__init__(**data)
+        self._tracker = tracker
+
+    async def pre_agent_turn(
+        self,
+        ctx: agents.HookCallbackContext,
+        invocation: agent_hook.PreAgentTurn,
+    ) -> None:
+        del invocation
+        self._tracker.capture_context(ctx)
+
+
+class ToolCallTracker:
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._starts: dict[str, float] = {}
+
+    def start(self, tool_call_id: str) -> None:
+        self._starts[tool_call_id] = self._clock()
+
+    def finish(self, tool_call_id: str) -> float:
+        started = self._starts.pop(tool_call_id, None)
+        if started is None:
+            return 0.0
+        return max(0.0, self._clock() - started)
+
+
+class ToolLoggingHook(agents.Hook):
+    _tracker: ToolCallTracker = PrivateAttr()
+
+    def __init__(self, tracker: ToolCallTracker, **data: Any) -> None:
+        super().__init__(**data)
+        self._tracker = tracker
+
+    async def pre_tool_call(
+        self,
+        ctx: agents.HookCallbackContext,
+        call: agent_hook.PreToolCall,
+    ) -> None:
+        del ctx
+        self._tracker.start(call.tool_call_id)
+
+    async def post_tool_call(
+        self,
+        ctx: agents.HookCallbackContext,
+        call: agent_hook.PostToolCall,
+    ) -> None:
+        del ctx
+        duration_ms = self._tracker.finish(call.tool_call_id) * 1000.0
+        failed = call.error is not None or call.tool_result.is_error
+        outcome = "error" if failed else "ok"
+        logger.info(
+            "agent tool call tool=%s duration_ms=%.1f outcome=%s",
+            call.tool_name,
+            duration_ms,
+            outcome,
         )

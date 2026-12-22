@@ -5,7 +5,13 @@ from typing import cast
 from mistralai import agents
 from mistralai.agents import hook as agent_hook
 
-from feature_coder.agent_hooks import UsageMeterHook
+from feature_coder.agent_hooks import (
+    SessionTracker,
+    SessionTrackerHook,
+    ToolCallTracker,
+    ToolLoggingHook,
+    UsageMeterHook,
+)
 from feature_coder.costing import UsageReporter
 
 CTX = cast(agents.HookCallbackContext, SimpleNamespace())
@@ -101,6 +107,75 @@ class TestUsageMeterHook(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "no EUR price configured"):
             reporter = UsageReporter("unknown-model")
             UsageMeterHook(model="unknown-model", reporter=reporter.report)
+
+
+class TestSessionTrackerHook(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_agent_turn_captures_session_id(self) -> None:
+        tracker = SessionTracker()
+        hook = SessionTrackerHook(tracker)
+        ctx = cast(
+            agents.HookCallbackContext,
+            SimpleNamespace(session=SimpleNamespace(id="session-1")),
+        )
+
+        await hook.pre_agent_turn(ctx, cast(agent_hook.PreAgentTurn, SimpleNamespace()))
+
+        self.assertEqual(tracker.session_id, "session-1")
+
+
+class TestToolLoggingHook(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_log_has_name_duration_and_ok_without_content(self) -> None:
+        times = iter([10.0, 10.125])
+        hook = ToolLoggingHook(ToolCallTracker(clock=lambda: next(times)))
+        pre = cast(
+            agent_hook.PreToolCall,
+            SimpleNamespace(tool_call_id="call-1", tool_name="file_system.bash"),
+        )
+        post = cast(
+            agent_hook.PostToolCall,
+            SimpleNamespace(
+                tool_call_id="call-1",
+                tool_name="file_system.bash",
+                tool_result=SimpleNamespace(is_error=False),
+                error=None,
+                arguments={"command": "secret-command"},
+            ),
+        )
+
+        with self.assertLogs("feature_coder.agent_hooks", level="INFO") as logs:
+            await hook.pre_tool_call(CTX, pre)
+            await hook.post_tool_call(CTX, post)
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("file_system.bash", logs.output[0])
+        self.assertIn("125.0", logs.output[0])
+        self.assertIn("outcome=ok", logs.output[0])
+        self.assertNotIn("secret-command", logs.output[0])
+
+    async def test_tool_log_marks_error_without_error_content(self) -> None:
+        times = iter([20.0, 20.05])
+        hook = ToolLoggingHook(ToolCallTracker(clock=lambda: next(times)))
+        pre = cast(
+            agent_hook.PreToolCall,
+            SimpleNamespace(tool_call_id="call-2", tool_name="file_system.read"),
+        )
+        post = cast(
+            agent_hook.PostToolCall,
+            SimpleNamespace(
+                tool_call_id="call-2",
+                tool_name="file_system.read",
+                tool_result=SimpleNamespace(is_error=True),
+                error=SimpleNamespace(message="sensitive-error"),
+            ),
+        )
+
+        with self.assertLogs("feature_coder.agent_hooks", level="INFO") as logs:
+            await hook.pre_tool_call(CTX, pre)
+            await hook.post_tool_call(CTX, post)
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("outcome=error", logs.output[0])
+        self.assertNotIn("sensitive-error", logs.output[0])
 
 
 if __name__ == "__main__":

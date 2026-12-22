@@ -7,11 +7,13 @@ credentials; the agent returns file changes for the worker to validate and write
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
+import logging
 import os
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -35,6 +37,11 @@ from .models import (
     Spec,
     Ticket,
 )
+
+if TYPE_CHECKING:
+    from .agent_hooks import SessionTracker
+
+logger = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
 
@@ -559,6 +566,39 @@ class CoderOutput(BaseModel):
     infrastructure_error: str = ""
 
 
+async def _final_session_status(session_id: str) -> str:
+    from mistralai import agents
+
+    async for info in agents.list_sessions(host="local"):
+        if info.id == session_id:
+            if info.termination is None:
+                return str(info.status)
+            return f"{info.status} {type(info.termination).__name__}"
+    return "unknown"
+
+
+async def _cancel_agent_session(
+    agent: Any,
+    tracker: SessionTracker,
+    result: Any,
+) -> None:
+    result_session_id = getattr(result, "session_id", None)
+    session_id = tracker.session_id or result_session_id
+    if not isinstance(session_id, str) or not session_id:
+        return
+    try:
+        await agent.session(session_id).cancel()
+        status = await _final_session_status(session_id)
+    except Exception as error:
+        logger.warning(
+            "agent session cleanup failed session_id=%s status=unknown error_type=%s",
+            session_id,
+            type(error).__name__,
+        )
+        return
+    logger.info("agent session cleanup session_id=%s status=%s", session_id, status)
+
+
 async def run_agent_in_sandbox(
     spec: Spec,
     ticket: Ticket,
@@ -573,6 +613,7 @@ async def run_agent_in_sandbox(
     from mistralai import agents
 
     from .agent import CODER_MODEL, build_coder_agent, project_for_ticket
+    from .agent_hooks import SessionTracker
 
     project = project_for_ticket(ticket)
     rust_setup = "rustup component add rustfmt clippy\n" if project == "backend" else ""
@@ -584,26 +625,30 @@ async def run_agent_in_sandbox(
         "cd /workspace/fambank\n"
     )
     reporter = usage_reporter or UsageReporter(CODER_MODEL)
+    tracker = SessionTracker()
     agent = build_coder_agent(
         fix_mode=attempt > 1,
         setup_script=setup,
         project=project,
         usage_reporter=reporter.report,
+        session_tracker=tracker,
     )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
 
     idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
     if idempotency_generation:
         idempotency_key += f"/i{idempotency_generation}"
+    result: Any = None
     with _agent_model_key():
-        result = await agent.run(
-            prompt,
-            output_type=CoderOutput,
-            idempotency_key=idempotency_key,
-        )
-        if isinstance(result, (agents.Busy, agents.Running)):
-            raise InfraError("infra: coder turn is still running")
         try:
+            result = await agent.run(
+                prompt,
+                output_type=CoderOutput,
+                on_event=tracker.on_event,
+                idempotency_key=idempotency_key,
+            )
+            if isinstance(result, (agents.Busy, agents.Running)):
+                raise InfraError("infra: coder turn is still running")
             reporter.validate()
             cost_eur = reporter.snapshot().cost_eur
             if isinstance(result, agents.Failed):
@@ -639,9 +684,7 @@ async def run_agent_in_sandbox(
                 cost_eur=cost_eur,
             )
         finally:
-            session_id = getattr(result, "session_id", None)
-            if isinstance(session_id, str) and session_id:
-                await agent.session(session_id).cancel()
+            await asyncio.shield(_cancel_agent_session(agent, tracker, result))
 
 
 def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str) -> str:

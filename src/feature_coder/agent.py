@@ -7,7 +7,13 @@ from collections.abc import Callable
 
 from mistralai import agents
 
-from .agent_hooks import UsageMeterHook
+from .agent_hooks import (
+    SessionTracker,
+    SessionTrackerHook,
+    ToolCallTracker,
+    ToolLoggingHook,
+    UsageMeterHook,
+)
 from .costing import UsageSnapshot, price_for_model
 from .models import Ticket
 
@@ -73,8 +79,10 @@ def build_coder_agent(
     setup_script: str = "",
     project: str = "backend",
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
+    session_tracker: SessionTracker | None = None,
 ) -> agents.Agent:
     price_for_model(CODER_MODEL)
+    tracker = session_tracker or SessionTracker()
     instructions = BASE_INSTRUCTIONS + (FIX_MODE_INSTRUCTIONS if fix_mode else "")
     sandbox = agents.MistralSandbox(
         image=_image_for_project(project),
@@ -93,6 +101,8 @@ def build_coder_agent(
             UsageMeterHook(
                 model=CODER_MODEL,
                 reporter=usage_reporter or _ignore_usage,
-            )
+            ),
+            SessionTrackerHook(tracker),
+            ToolLoggingHook(ToolCallTracker()),
         ],
     )
