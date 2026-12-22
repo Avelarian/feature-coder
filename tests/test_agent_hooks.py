@@ -17,9 +17,13 @@ from feature_coder.costing import UsageReporter
 CTX = cast(agents.HookCallbackContext, SimpleNamespace())
 
 
-def invocation(usage: agents.TokenUsage | None) -> agent_hook.PostLlmCall:
+def invocation(
+    usage: agents.TokenUsage | None,
+    *,
+    turn_id: str = "turn-1",
+) -> agent_hook.PostLlmCall:
     return agent_hook.PostLlmCall(
-        turn_id="turn-1",
+        turn_id=turn_id,
         content=[],
         text="",
         tool_calls=(),
@@ -27,6 +31,10 @@ def invocation(usage: agents.TokenUsage | None) -> agent_hook.PostLlmCall:
         finish_reason="stop",
         usage=usage,
     )
+
+
+def pre_invocation(turn_id: str = "turn-1") -> agent_hook.PreLlmCall:
+    return agent_hook.PreLlmCall(turn_id=turn_id)
 
 
 def usage(
@@ -107,6 +115,90 @@ class TestUsageMeterHook(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "no EUR price configured"):
             reporter = UsageReporter("unknown-model")
             UsageMeterHook(model="unknown-model", reporter=reporter.report)
+
+    async def test_llm_call_log_has_model_tokens_duration_and_cost_without_content(self) -> None:
+        times = iter([10.0, 10.250])
+        reporter = UsageReporter("mistral-large-4-0")
+        meter = UsageMeterHook(
+            model="mistral-large-4-0",
+            reporter=reporter.report,
+            clock=lambda: next(times),
+        )
+        post = agent_hook.PostLlmCall(
+            turn_id="turn-log",
+            content=[],
+            text="secret-chain-of-thought",
+            tool_calls=(),
+            reasoning="sensitive-reasoning",
+            finish_reason="stop",
+            usage=usage(1_000, 500),
+        )
+
+        with self.assertLogs("feature_coder.agent_hooks", level="INFO") as logs:
+            await meter.pre_llm_call(CTX, pre_invocation("turn-log"))
+            await meter.post_llm_call(CTX, post)
+
+        self.assertEqual(len(logs.output), 1)
+        line = logs.output[0]
+        self.assertIn("model=mistral-large-4-0", line)
+        self.assertIn("input_tokens=1000", line)
+        self.assertIn("output_tokens=500", line)
+        self.assertIn("duration_ms=250.0", line)
+        self.assertIn("cumulative_cost_eur=", line)
+        self.assertNotIn("secret-chain-of-thought", line)
+        self.assertNotIn("sensitive-reasoning", line)
+
+    async def test_llm_call_log_cumulative_cost_accumulates(self) -> None:
+        times = iter([0.0, 0.1, 0.1, 0.3])
+        reporter = UsageReporter("mistral-large-4-0")
+        meter = UsageMeterHook(
+            model="mistral-large-4-0",
+            reporter=reporter.report,
+            clock=lambda: next(times),
+        )
+
+        with self.assertLogs("feature_coder.agent_hooks", level="INFO") as logs:
+            await meter.pre_llm_call(CTX, pre_invocation("turn-a"))
+            await meter.post_llm_call(CTX, invocation(usage(1_000, 0), turn_id="turn-a"))
+            await meter.pre_llm_call(CTX, pre_invocation("turn-b"))
+            await meter.post_llm_call(CTX, invocation(usage(1_000, 0), turn_id="turn-b"))
+
+        self.assertEqual(len(logs.output), 2)
+        first_cost = float(logs.output[0].split("cumulative_cost_eur=")[1])
+        second_cost = float(logs.output[1].split("cumulative_cost_eur=")[1])
+        self.assertGreater(second_cost, first_cost)
+
+    async def test_llm_call_log_handles_missing_usage(self) -> None:
+        times = iter([5.0, 5.1])
+        reporter = UsageReporter("mistral-large-4-0")
+        meter = UsageMeterHook(
+            model="mistral-large-4-0",
+            reporter=reporter.report,
+            clock=lambda: next(times),
+        )
+
+        with self.assertLogs("feature_coder.agent_hooks", level="INFO") as logs:
+            await meter.pre_llm_call(CTX, pre_invocation("turn-missing"))
+            await meter.post_llm_call(CTX, invocation(None, turn_id="turn-missing"))
+
+        self.assertEqual(len(logs.output), 1)
+        line = logs.output[0]
+        self.assertIn("input_tokens=0", line)
+        self.assertIn("output_tokens=0", line)
+        self.assertIn("duration_ms=100.0", line)
+
+    async def test_llm_call_log_without_pre_call_reports_zero_duration(self) -> None:
+        reporter = UsageReporter("mistral-large-4-0")
+        meter = UsageMeterHook(
+            model="mistral-large-4-0",
+            reporter=reporter.report,
+        )
+
+        with self.assertLogs("feature_coder.agent_hooks", level="INFO") as logs:
+            await meter.post_llm_call(CTX, invocation(usage(100, 50), turn_id="turn-orphan"))
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("duration_ms=0.0", logs.output[0])
 
 
 class TestSessionTrackerHook(unittest.IsolatedAsyncioTestCase):

@@ -25,17 +25,29 @@ class UsageMeterHook(agents.Hook):
     missing_usage_calls: int = 0
 
     _reporter: Callable[[UsageSnapshot], None] = PrivateAttr()
+    _clock: Callable[[], float] = PrivateAttr()
+    _llm_starts: dict[str, float] = PrivateAttr(default_factory=dict)
 
     def __init__(
         self,
         *,
         model: str,
         reporter: Callable[[UsageSnapshot], None],
+        clock: Callable[[], float] = time.monotonic,
         **data: Any,
     ) -> None:
         price_for_model(model)
         super().__init__(model=model, **data)
         self._reporter = reporter
+        self._clock = clock
+
+    async def pre_llm_call(
+        self,
+        ctx: agents.HookCallbackContext,
+        invocation: agent_hook.PreLlmCall,
+    ) -> None:
+        del ctx
+        self._llm_starts[invocation.turn_id] = self._clock()
 
     async def post_llm_call(
         self,
@@ -43,6 +55,8 @@ class UsageMeterHook(agents.Hook):
         invocation: agent_hook.PostLlmCall,
     ) -> None:
         del ctx
+        started = self._llm_starts.pop(invocation.turn_id, None)
+        duration_ms = max(0.0, self._clock() - started) * 1000.0 if started is not None else 0.0
         self.llm_calls += 1
         usage = invocation.usage
         if usage is None:
@@ -53,18 +67,26 @@ class UsageMeterHook(agents.Hook):
             self.cache_write_tokens += usage.cache_write_tokens
             self.output_tokens += usage.output_tokens
             self.reasoning_tokens += usage.reasoning_tokens
-        self._reporter(
-            UsageSnapshot.create(
-                self.model,
-                input_tokens=self.input_tokens,
-                cached_input_tokens=self.cached_input_tokens,
-                cache_write_tokens=self.cache_write_tokens,
-                output_tokens=self.output_tokens,
-                reasoning_tokens=self.reasoning_tokens,
-                llm_calls=self.llm_calls,
-                missing_usage_calls=self.missing_usage_calls,
-            )
+        snapshot = UsageSnapshot.create(
+            self.model,
+            input_tokens=self.input_tokens,
+            cached_input_tokens=self.cached_input_tokens,
+            cache_write_tokens=self.cache_write_tokens,
+            output_tokens=self.output_tokens,
+            reasoning_tokens=self.reasoning_tokens,
+            llm_calls=self.llm_calls,
+            missing_usage_calls=self.missing_usage_calls,
         )
+        logger.info(
+            "agent llm call model=%s input_tokens=%d output_tokens=%d "
+            "duration_ms=%.1f cumulative_cost_eur=%.6f",
+            self.model,
+            usage.input_tokens if usage is not None else 0,
+            usage.output_tokens if usage is not None else 0,
+            duration_ms,
+            snapshot.cost_eur,
+        )
+        self._reporter(snapshot)
 
 
 class SessionTracker:
