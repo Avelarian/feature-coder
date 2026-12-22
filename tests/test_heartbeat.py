@@ -7,12 +7,14 @@ import temporalio.activity
 import temporalio.workflow
 from mistralai.workflows.core.sandbox import get_sandbox_restrictions
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 from feature_coder import decisions
 from feature_coder.activities.heartbeat import heartbeat_await
+from feature_coder.errors import InfraError, heartbeat_attempt_cost, is_infra_error
 
 
 @temporalio.activity.defn(name="heartbeat-regression-activity")
@@ -66,6 +68,36 @@ class TestHeartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(beats), 2)
         self.assertEqual(beats[0], {"value": 0})
         self.assertIn({"value": 1}, beats)
+
+    async def test_infra_failure_carries_latest_usage_details(self) -> None:
+        details = {"feature_coder_usage": 1, "attempt_cost_eur": 0.75}
+
+        async def operation() -> None:
+            raise InfraError("infra: sandbox 500")
+
+        with (
+            patch("feature_coder.activities.heartbeat.activity_heartbeat"),
+            self.assertRaises(ApplicationError) as raised,
+        ):
+            await heartbeat_await(operation(), lambda: details)
+
+        self.assertTrue(is_infra_error(raised.exception))
+        self.assertEqual(heartbeat_attempt_cost(raised.exception), 0.75)
+
+    async def test_hard_failure_is_not_wrapped(self) -> None:
+        details = {"feature_coder_usage": 1, "attempt_cost_eur": 0.75}
+        error = RuntimeError("hard failure")
+
+        async def operation() -> None:
+            raise error
+
+        with (
+            patch("feature_coder.activities.heartbeat.activity_heartbeat"),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            await heartbeat_await(operation(), lambda: details)
+
+        self.assertIs(raised.exception, error)
 
     async def test_real_temporal_activity_heartbeats_prevent_timeout(self) -> None:
         original = decisions.HEARTBEAT_INTERVAL_SECONDS

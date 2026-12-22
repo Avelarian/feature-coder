@@ -8,8 +8,10 @@ from typing import Any, ParamSpec, TypeVar
 
 import mistralai.workflows as workflows
 from mistralai.workflows import activity_heartbeat
+from temporalio.exceptions import ApplicationError
 
 from .. import decisions
+from ..errors import is_infra_error
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -34,6 +36,19 @@ async def heartbeat_await(  # noqa: UP047
             if task in done:
                 return await task
             emit_heartbeat(details())
+    except Exception as error:
+        current_details = details()
+        if (
+            isinstance(current_details, dict)
+            and current_details.get("feature_coder_usage") == 1
+            and is_infra_error(error)
+        ):
+            raise ApplicationError(
+                str(error),
+                current_details,
+                type=type(error).__name__,
+            ) from error
+        raise
     finally:
         if not task.done():
             task.cancel()

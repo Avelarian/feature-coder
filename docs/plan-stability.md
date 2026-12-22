@@ -12,7 +12,8 @@ fambank.
   loudly. Reasoning tokens are not added a second time.
 - Publish attempt and run totals in heartbeat details after every LLM call and
   from the background liveness heartbeat. Recover Temporal's
-  `last_heartbeat_details` on timeout/retry and count every activity attempt once.
+  `last_heartbeat_details` or serialized activity-error details on timeout/retry
+  and count every activity attempt once.
 - Enforce the existing cap before new work and after reported/recovered usage.
 - Defer the optional billing-budget endpoint. Historical T1-T5 usage is
   unmetered and cannot be reconstructed.

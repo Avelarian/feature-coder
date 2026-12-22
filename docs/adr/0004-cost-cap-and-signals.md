@@ -18,8 +18,9 @@ totals.
 The usage hook publishes attempt and run totals in activity heartbeat details
 after each LLM call. A background task also publishes the latest snapshot for
 liveness. On activity timeout or retry, the workflow recovers Temporal's last
-heartbeat details from the error chain and counts each failed activity attempt
-once. This includes failed and timed-out attempts in the cap.
+heartbeat details or the usage snapshot serialized in activity-error details
+from the error chain and counts each failed activity attempt once. This includes
+failed and timed-out attempts in the cap.
 
 Spec ambiguities pause the run on `specs/<id>/questions.md` and wait for the
 `answers` signal. Agent-reported sandbox and tool infrastructure failures never
