@@ -2,8 +2,11 @@ import unittest
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
+from temporalio.exceptions import TimeoutError as TemporalTimeoutError
+from temporalio.exceptions import TimeoutType
+
 from feature_coder import decisions
-from feature_coder.errors import GitHubInfraError
+from feature_coder.errors import GitHubInfraError, heartbeat_attempt_cost
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 
@@ -75,6 +78,22 @@ class TestInfraRecording(unittest.IsolatedAsyncioTestCase):
         self.assertIn("delay=5s", note)
         sleep.assert_awaited_once_with(5)
         logger.warning.assert_called_once()
+
+
+class TestHeartbeatCostRecovery(unittest.TestCase):
+    def test_reads_last_heartbeat_details_from_the_error_chain(self) -> None:
+        timeout = TemporalTimeoutError(
+            "activity Heartbeat timeout",
+            type=TimeoutType.HEARTBEAT,
+            last_heartbeat_details=[{"feature_coder_usage": 1, "attempt_cost_eur": 0.75}],
+        )
+        error = RuntimeError("activity failed")
+        error.__cause__ = timeout
+
+        self.assertEqual(heartbeat_attempt_cost(error), 0.75)
+
+    def test_ignores_errors_without_usage_details(self) -> None:
+        self.assertIsNone(heartbeat_attempt_cost(RuntimeError("failed")))
 
 
 class TestMaxTicketsInput(unittest.TestCase):

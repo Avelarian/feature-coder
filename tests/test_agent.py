@@ -12,6 +12,7 @@ from feature_coder.agent import (
     build_coder_agent,
     project_for_ticket,
 )
+from feature_coder.agent_hooks import UsageMeterHook
 from feature_coder.models import Ticket
 
 
@@ -154,6 +155,27 @@ class TestCoderAgent(unittest.TestCase):
         instructions = agent_class.call_args.kwargs["instructions"]
         self.assertIn("Do not commit or push", instructions)
         self.assertNotIn("Commit and push on the ticket branch only", instructions)
+
+    def test_usage_meter_hook_is_registered(self) -> None:
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent()
+
+        hooks = agent_class.call_args.kwargs["hooks"]
+        self.assertTrue(any(isinstance(hook, UsageMeterHook) for hook in hooks))
+
+    def test_unknown_model_fails_before_agent_construction(self) -> None:
+        with (
+            patch("feature_coder.agent.CODER_MODEL", "unknown-model"),
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            with self.assertRaisesRegex(ValueError, "no EUR price configured"):
+                build_coder_agent()
+
+        agent_class.assert_not_called()
 
     def test_unknown_project_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "unknown sandbox project"):

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from mistralai import agents
 
 from feature_coder import gitio
+from feature_coder.costing import UsageReporter, UsageSnapshot
 from feature_coder.errors import InfraError
 from feature_coder.gitio import CoderFileChange, CoderOutput
 from feature_coder.models import AgentRunResult, FileChange, Spec, Ticket
@@ -37,6 +38,7 @@ async def call_runtime(
     ticket: Ticket = TICKET,
     attempt: int = 1,
     idempotency_generation: int = 0,
+    usage_reporter: UsageReporter | None = None,
 ) -> tuple[AgentRunResult, MagicMock]:
     with (
         patch("feature_coder.agent.build_coder_agent", return_value=agent) as builder,
@@ -49,6 +51,7 @@ async def call_runtime(
             attempt,
             "previous report" if attempt > 1 else "",
             idempotency_generation,
+            usage_reporter=usage_reporter,
         )
     return result, builder
 
@@ -106,6 +109,46 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         agent.session.assert_called_once_with("session-1")
         session.cancel.assert_awaited_once_with()
 
+    async def test_hook_usage_determines_result_cost(self) -> None:
+        output = CoderOutput(changes=[], report="implemented")
+        agent, _ = make_agent(output)
+        reporter = UsageReporter("mistral-large-4-0", spent_before_eur=0.25)
+
+        async def run_with_usage(*args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            reporter.report(
+                UsageSnapshot.create(
+                    "mistral-large-4-0",
+                    input_tokens=1_000_000,
+                    cached_input_tokens=200_000,
+                    output_tokens=500_000,
+                )
+            )
+            return SimpleNamespace(output=output, session_id="session-1")
+
+        agent.run = AsyncMock(side_effect=run_with_usage)
+
+        result, _ = await call_runtime(agent, usage_reporter=reporter)
+
+        self.assertAlmostEqual(result.cost_eur, 1.3804)
+
+    async def test_zero_hook_usage_after_llm_calls_fails_the_run(self) -> None:
+        output = CoderOutput(changes=[], report="implemented")
+        agent, session = make_agent(output)
+        reporter = UsageReporter("mistral-large-4-0")
+
+        async def run_with_zero_usage(*args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            reporter.report(UsageSnapshot.create("mistral-large-4-0"))
+            return SimpleNamespace(output=output, session_id="session-1")
+
+        agent.run = AsyncMock(side_effect=run_with_zero_usage)
+
+        with self.assertRaisesRegex(RuntimeError, "zero token usage"):
+            await call_runtime(agent, usage_reporter=reporter)
+
+        session.cancel.assert_awaited_once_with()
+
     async def test_frontend_fix_attempt_uses_frontend_project_and_attempt_key(self) -> None:
         ticket = Ticket(
             id="T6",
@@ -159,20 +202,27 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             infrastructure_error="file_system helper invalid syntax",
         )
         agent, session = make_agent(output)
+        reporter = UsageReporter("mistral-large-4-0")
 
         async def run_with_usage(*args: Any, **kwargs: Any) -> Any:
-            del args
-            await kwargs["on_event"](SimpleNamespace(usage=SimpleNamespace(total_tokens=1_000_000)))
+            del args, kwargs
+            reporter.report(
+                UsageSnapshot.create(
+                    "mistral-large-4-0",
+                    input_tokens=1_000_000,
+                    output_tokens=0,
+                )
+            )
             return SimpleNamespace(output=output, session_id="session-1")
 
         agent.run = AsyncMock(side_effect=run_with_usage)
 
-        result, _ = await call_runtime(agent)
+        result, _ = await call_runtime(agent, usage_reporter=reporter)
 
         self.assertEqual(result.infrastructure_error, "file_system helper invalid syntax")
         self.assertEqual(result.questions, "")
         self.assertEqual(result.changes, ())
-        self.assertEqual(result.cost_eur, gitio.PRICE_EUR_PER_1M_TOKENS)
+        self.assertAlmostEqual(result.cost_eur, 0.595)
         session.cancel.assert_awaited_once_with()
 
     async def test_failed_tool_unavailable_is_infra_even_when_not_retryable(self) -> None:

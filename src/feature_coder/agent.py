@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 
 from mistralai import agents
 
+from .agent_hooks import UsageMeterHook
+from .costing import UsageSnapshot, price_for_model
 from .models import Ticket
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
@@ -61,11 +64,17 @@ def _image_for_project(project: str) -> str:
     raise ValueError(f"unknown sandbox project: {project}")
 
 
+def _ignore_usage(snapshot: UsageSnapshot) -> None:
+    del snapshot
+
+
 def build_coder_agent(
     fix_mode: bool = False,
     setup_script: str = "",
     project: str = "backend",
+    usage_reporter: Callable[[UsageSnapshot], None] | None = None,
 ) -> agents.Agent:
+    price_for_model(CODER_MODEL)
     instructions = BASE_INSTRUCTIONS + (FIX_MODE_INSTRUCTIONS if fix_mode else "")
     sandbox = agents.MistralSandbox(
         image=_image_for_project(project),
@@ -80,4 +89,10 @@ def build_coder_agent(
         instructions=instructions,
         max_iterations=CODER_MAX_TURNS,
         environment=sandbox,
+        hooks=[
+            UsageMeterHook(
+                model=CODER_MODEL,
+                reporter=usage_reporter or _ignore_usage,
+            )
+        ],
     )

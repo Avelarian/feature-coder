@@ -14,6 +14,7 @@ from mistralai.workflows import prepare_workflows
 from mistralai.workflows.core.sandbox import get_sandbox_restrictions
 from mistralai.workflows.testing.test_worker import get_internal_activities
 from temporalio.client import WorkflowFailureError
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
@@ -96,6 +97,18 @@ spec_id: "001"
 TASK_QUEUE = "feature-coder-test"
 
 
+def activity_timeout(cost_eur: float) -> ApplicationError:
+    return ApplicationError(
+        "activity Heartbeat timeout",
+        {
+            "feature_coder_usage": 1,
+            "attempt_cost_eur": cost_eur,
+            "total_cost_eur": cost_eur,
+        },
+        type="TimeoutError",
+    )
+
+
 class FakeBackend:
     """Shared fake GitHub state; records activity calls. PRs keyed by head branch."""
 
@@ -136,6 +149,7 @@ class FakeBackend:
         self._run_infra_idx = 0
         self._agent_infra_idx = 0
         self.run_generations: list[tuple[str, int]] = []
+        self.run_spent: list[float] = []
         self.infra_failed = asyncio.Event()
 
     def next_check(self) -> bool:
@@ -200,9 +214,11 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         attempt: int,
         fix_report: str,
         idempotency_generation: int = 0,
+        spent_before_eur: float = 0.0,
     ) -> AgentRunResult:
         backend.calls.append(f"run_ticket:{ticket.id}:a{attempt}")
         backend.run_generations.append((ticket.id, idempotency_generation))
+        backend.run_spent.append(spent_before_eur)
         if backend._run_infra_idx < len(backend.run_infra_plan):
             error = backend.run_infra_plan[backend._run_infra_idx]
             backend._run_infra_idx += 1
@@ -481,6 +497,37 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tickets[0].attempts, 1)
         self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 4)
         self.assertNotIn("run_ticket:T1:a2", backend.calls)
+
+    async def test_timed_out_agent_usage_is_recovered_before_retry(self) -> None:
+        backend = FakeBackend(
+            run_infra_plan=[activity_timeout(0.75)],
+            cost=0.5,
+        )
+
+        result = await self._run_workflow(
+            backend,
+            "wf-timeout-cost-recovery",
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 2)
+        self.assertEqual(backend.run_spent[:2], [0.0, 0.75])
+        self.assertAlmostEqual(result.total_cost_eur, 1.75)
+
+    async def test_recovered_timeout_usage_enforces_cap_without_retry(self) -> None:
+        backend = FakeBackend(run_infra_plan=[activity_timeout(1.5)])
+
+        result = await self._run_workflow(
+            backend,
+            "wf-timeout-cost-cap",
+            cap_eur=1.0,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "capped")
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 1)
+        self.assertAlmostEqual(result.total_cost_eur, 1.5)
 
     async def test_4xx_stops_run_without_retry(self) -> None:
         backend = FakeBackend(

@@ -18,6 +18,7 @@ import httpx
 from pydantic import BaseModel
 
 from .constants import BASE_BRANCH, MAX_ATTEMPTS, PROTECTED_PATHS, TARGET_REPO
+from .costing import UsageReporter
 from .errors import (
     GitHubHardError,
     GitHubInfraError,
@@ -36,7 +37,6 @@ from .models import (
 )
 
 GITHUB_API = "https://api.github.com"
-PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
 
 
 def _env_token() -> str:
@@ -533,19 +533,6 @@ async def open_pr(head: str, base: str, title: str, body: str) -> str:
     return _pr_url(response)
 
 
-def _usage_total_tokens(events: list[Any]) -> int:
-    total = 0
-    for event in events:
-        usage = getattr(event, "usage", None)
-        if usage is not None:
-            total += int(getattr(usage, "total_tokens", 0) or 0)
-    return total
-
-
-def _cost_eur(tokens: int) -> float:
-    return tokens * PRICE_EUR_PER_1M_TOKENS / 1_000_000.0
-
-
 class CoderFileChange(BaseModel):
     path: str
     content: str | None
@@ -579,11 +566,13 @@ async def run_agent_in_sandbox(
     attempt: int,
     fix_report: str,
     idempotency_generation: int = 0,
+    *,
+    usage_reporter: UsageReporter | None = None,
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
     from mistralai import agents
 
-    from .agent import build_coder_agent, project_for_ticket
+    from .agent import CODER_MODEL, build_coder_agent, project_for_ticket
 
     project = project_for_ticket(ticket)
     rust_setup = "rustup component add rustfmt clippy\n" if project == "backend" else ""
@@ -594,16 +583,14 @@ async def run_agent_in_sandbox(
         f"{_repo_url()} /workspace/fambank\n"
         "cd /workspace/fambank\n"
     )
+    reporter = usage_reporter or UsageReporter(CODER_MODEL)
     agent = build_coder_agent(
         fix_mode=attempt > 1,
         setup_script=setup,
         project=project,
+        usage_reporter=reporter.report,
     )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
-    events: list[Any] = []
-
-    async def on_event(event: Any) -> None:
-        events.append(event)
 
     idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
     if idempotency_generation:
@@ -612,13 +599,13 @@ async def run_agent_in_sandbox(
         result = await agent.run(
             prompt,
             output_type=CoderOutput,
-            on_event=on_event,
             idempotency_key=idempotency_key,
         )
         if isinstance(result, (agents.Busy, agents.Running)):
             raise InfraError("infra: coder turn is still running")
         try:
-            cost_eur = _cost_eur(_usage_total_tokens(events))
+            reporter.validate()
+            cost_eur = reporter.snapshot().cost_eur
             if isinstance(result, agents.Failed):
                 error = result.error
                 message = f"coder agent turn failed: {error.message}"

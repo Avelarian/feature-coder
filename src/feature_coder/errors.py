@@ -63,6 +63,24 @@ def root_error(error: BaseException) -> BaseException:
     return root
 
 
+def heartbeat_attempt_cost(error: BaseException) -> float | None:
+    for current in _error_chain(error):
+        raw_details = getattr(current, "last_heartbeat_details", None)
+        if not raw_details:
+            raw_details = getattr(current, "details", None)
+        if not raw_details:
+            continue
+        details = [raw_details] if isinstance(raw_details, dict) else raw_details
+        for detail in details:
+            if not isinstance(detail, dict) or detail.get("feature_coder_usage") != 1:
+                continue
+            value = detail.get("attempt_cost_eur")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise RuntimeError("invalid attempt_cost_eur in usage heartbeat details")
+            return float(value)
+    return None
+
+
 def is_infra_error(error: BaseException) -> bool:
     for current in _error_chain(error):
         error_type = getattr(current, "type", None)
