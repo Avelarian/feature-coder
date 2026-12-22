@@ -21,6 +21,8 @@ from ..activities import (
     commit_sha,
     ensure_branch_activity,
     fast_forward_activity,
+    get_pr_base_branch_activity,
+    get_pr_head_branch_activity,
     judge_ticket,
     load_spec,
     open_pr_activity,
@@ -36,7 +38,7 @@ from ..activities import (
     write_file_changes_activity,
     write_spec_file,
 )
-from ..constants import BASE_BRANCH
+from ..constants import BASE_BRANCH, TARGET_REPO
 from ..errors import heartbeat_attempt_cost, is_infra_error, root_error
 from ..models import (
     AgentRunResult,
@@ -110,9 +112,12 @@ class FeatureCoderWorkflow:
         max_diff_lines: int = decisions.DEFAULT_MAX_DIFF_LINES,
         max_diff_files: int = decisions.DEFAULT_MAX_DIFF_FILES,
         auto_merge: bool = False,
+        calibration_pr: int | None = None,
     ) -> SpecRunResult:
         decisions.validate_max_tickets(max_tickets)
         decisions.validate_ci_timeout_seconds(ci_timeout_seconds)
+        if calibration_pr is not None:
+            return await self._run_calibration(spec_id, calibration_pr, cap_eur)
         result = SpecRunResult(spec_id=spec_id, status="completed")
         self._status = "running"
         self._infra_backoff_base_seconds = infra_backoff_base_seconds
@@ -280,6 +285,112 @@ class FeatureCoderWorkflow:
 
         self._status = result.status
         self._ticket_deadline = None
+        return result
+
+    async def _run_calibration(
+        self,
+        spec_id: str,
+        pr_number: int,
+        cap_eur: float,
+    ) -> SpecRunResult:
+        """Read-only calibration: review an existing PR without side effects.
+
+        No comments posted, no merges, no branch writes. Results returned
+        as workflow output for comparison with human review.
+        """
+        result = SpecRunResult(spec_id=spec_id, status="calibrating")
+        self._status = "calibrating"
+        spent = 0.0
+
+        await self._call(check_github_token_activity)
+        spec = await self._call(load_spec, spec_id)
+
+        head_branch = await self._call(get_pr_head_branch_activity, pr_number)
+        base_branch = await self._call(get_pr_base_branch_activity, pr_number)
+        result.pr_url = f"https://github.com/{TARGET_REPO}/pull/{pr_number}"
+
+        tickets_md = await self._call(read_tickets, spec.spec_id, head_branch)
+
+        agents_md = ""
+        try:
+            agents_md = await self._call(read_text_activity, "AGENTS.md", head_branch)
+        except Exception:
+            pass
+
+        verify = await self._call(
+            verify_static,
+            head_branch,
+            base_branch,
+            self._max_diff_lines,
+            self._max_diff_files,
+        )
+
+        verify_log = (
+            f"static: {'OK' if verify.static_ok else verify.static_log}\nci: {verify.ci_state}"
+        )
+
+        standards = await self._call(
+            review_axis,
+            "standards",
+            spec,
+            tickets_md,
+            agents_md,
+            head_branch,
+            verify_log,
+            spent,
+        )
+        spent += standards.cost_eur
+        if decisions.is_capped(spent, cap_eur):
+            result.status = "capped"
+            result.total_cost_eur = spent
+            self._status = result.status
+            return result
+
+        spec_review = await self._call(
+            review_axis,
+            "spec",
+            spec,
+            tickets_md,
+            agents_md,
+            head_branch,
+            verify_log,
+            spent,
+        )
+        spent += spec_review.cost_eur
+        if decisions.is_capped(spent, cap_eur):
+            result.status = "capped"
+            result.total_cost_eur = spent
+            self._status = result.status
+            return result
+
+        rating = decisions.danger_rating(standards, spec_review, verify)
+
+        approver = await self._call(
+            approve_and_merge_activity,
+            spec,
+            tickets_md,
+            head_branch,
+            result.pr_url,
+            standards.summary,
+            _format_findings(standards.findings),
+            spec_review.summary,
+            _format_findings(spec_review.findings),
+            rating.level,
+            rating.reasons,
+            verify.ci_state,
+            False,
+            spent,
+            True,
+        )
+        spent += approver.cost_eur
+
+        result.status = "calibrating"
+        result.total_cost_eur = spent
+        result.calibration_standards_json = _serialize_calibration(standards)
+        result.calibration_spec_review_json = _serialize_calibration(spec_review)
+        result.calibration_danger_rating_json = _serialize_calibration(rating)
+        result.calibration_approver_json = _serialize_calibration(approver)
+        self._status = result.status
         return result
 
     async def _run_ticket(
@@ -666,3 +777,11 @@ def _format_findings(findings: tuple[Finding, ...]) -> str:
     if not findings:
         return "No findings."
     return "\n".join(f"- {f.severity}: {f.file}:{f.line} — {f.message}" for f in findings)
+
+
+def _serialize_calibration(obj: Any) -> str:
+    """Serialize a calibration result object to JSON for workflow output."""
+    import dataclasses
+    import json
+
+    return json.dumps(dataclasses.asdict(obj))

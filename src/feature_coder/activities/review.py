@@ -104,6 +104,7 @@ async def approve_and_merge_activity(
     ci_state: str,
     auto_merge: bool,
     spent_before_eur: float = 0.0,
+    read_only: bool = False,
 ) -> ApproverResult:
     from .. import gitio
     from ..costing import UsageReporter
@@ -135,6 +136,14 @@ async def approve_and_merge_activity(
         auto_merge=auto_merge,
         usage_reporter=reporter,
     )
+
+    if read_only:
+        return ApproverResult(
+            approved=result.approved,
+            merged=False,
+            comments=result.comments,
+            cost_eur=result.cost_eur,
+        )
 
     merged = False
     if result.approved and auto_merge and danger_level == "low" and ci_state == "green":

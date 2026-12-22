@@ -93,10 +93,14 @@ class SpecPrUpdate:
 class SpecRunResult:
     spec_id: str
     status: str  # completed | paused_max_tickets | blocked | capped | integration_diverged
-    # | verify_failed | awaiting_human_merge
+    # | verify_failed | awaiting_human_merge | calibrating
     pr_url: str = ""
     tickets: list[TicketResult] = field(default_factory=list)
     total_cost_eur: float = 0.0
+    calibration_standards_json: str = ""
+    calibration_spec_review_json: str = ""
+    calibration_danger_rating_json: str = ""
+    calibration_approver_json: str = ""
 
 
 @dataclass(frozen=True)

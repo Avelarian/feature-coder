@@ -358,8 +358,6 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     @act
     async def read_text_activity(path: str, branch: str) -> str:
         backend.calls.append(f"read_text:{path}:{branch}")
-        if path == "AGENTS.md":
-            raise GitHubHardError("not found", status_code=404, body_excerpt="")
         return ""
 
     @act
@@ -399,16 +397,33 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         ci_state: str,
         auto_merge: bool,
         spent_before_eur: float = 0.0,
+        read_only: bool = False,
     ) -> ApproverResult:
-        backend.calls.append(f"approver:auto_merge={auto_merge}")
+        backend.calls.append(f"approver:auto_merge={auto_merge}:read_only={read_only}")
         approved = backend.approver_approved
-        merged = approved and auto_merge and danger_level == "low" and ci_state == "green"
+        merged = (
+            approved
+            and auto_merge
+            and danger_level == "low"
+            and ci_state == "green"
+            and not read_only
+        )
         return ApproverResult(
             approved=approved,
             merged=merged,
             comments="approver: looks good" if approved else "approver: not safe to merge",
             cost_eur=0.0,
         )
+
+    @act
+    async def get_pr_head_branch_activity(pr_number: int) -> str:
+        backend.calls.append(f"get_pr_head:{pr_number}")
+        return "spec/001"
+
+    @act
+    async def get_pr_base_branch_activity(pr_number: int) -> str:
+        backend.calls.append(f"get_pr_base:{pr_number}")
+        return "main"
 
     @act
     async def fast_forward_activity(
@@ -455,6 +470,8 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         review_axis,
         post_pr_comment_activity,
         approve_and_merge_activity,
+        get_pr_head_branch_activity,
+        get_pr_base_branch_activity,
         fast_forward_activity,
         open_pr_activity,
         ticket_integrated,
@@ -471,6 +488,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         infra_backoff_base_seconds: int | None = None,
         ci_timeout_seconds: int | None = None,
         auto_merge: bool = False,
+        calibration_pr: int | None = None,
         signal_after_start: Any = None,
     ) -> SpecRunResult:
         env = await WorkflowEnvironment.start_time_skipping()
@@ -498,6 +516,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                             input_data["ci_timeout_seconds"] = ci_timeout_seconds
                         if auto_merge:
                             input_data["auto_merge"] = auto_merge
+                        if calibration_pr is not None:
+                            input_data["calibration_pr"] = calibration_pr
                         handle: Any = await client.start_workflow(
                             wf_cls,
                             input_data,
@@ -528,6 +548,10 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
             pr_url=raw.get("pr_url", ""),
             tickets=[TicketResult(**t) for t in raw.get("tickets", [])],
             total_cost_eur=raw.get("total_cost_eur", 0.0),
+            calibration_standards_json=raw.get("calibration_standards_json", ""),
+            calibration_spec_review_json=raw.get("calibration_spec_review_json", ""),
+            calibration_danger_rating_json=raw.get("calibration_danger_rating_json", ""),
+            calibration_approver_json=raw.get("calibration_approver_json", ""),
         )
 
     async def test_happy_path(self) -> None:
@@ -988,6 +1012,57 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "awaiting_human_merge")
         approver_calls = [c for c in backend.calls if c.startswith("approver:")]
         self.assertIn("approver:auto_merge=True", approver_calls[0])
+
+    async def test_calibration_mode_read_only(self) -> None:
+        backend = FakeBackend()
+        result = await self._run_workflow(
+            backend,
+            "wf-calibration",
+            calibration_pr=9,
+        )
+        self.assertEqual(result.status, "calibrating")
+        self.assertIn("pull/9", result.pr_url)
+        self.assertIn("get_pr_head:9", backend.calls)
+        self.assertIn("get_pr_base:9", backend.calls)
+        self.assertIn("review_axis:standards", backend.calls)
+        self.assertIn("review_axis:spec", backend.calls)
+        approver_calls = [c for c in backend.calls if c.startswith("approver:")]
+        self.assertEqual(len(approver_calls), 1)
+        self.assertIn("read_only=True", approver_calls[0])
+        self.assertNotEqual(result.calibration_standards_json, "")
+        self.assertNotEqual(result.calibration_spec_review_json, "")
+        self.assertNotEqual(result.calibration_danger_rating_json, "")
+        self.assertNotEqual(result.calibration_approver_json, "")
+        import json
+
+        standards = json.loads(result.calibration_standards_json)
+        self.assertEqual(standards["axis"], "standards")
+
+    async def test_calibration_no_side_effects(self) -> None:
+        backend = FakeBackend()
+        result = await self._run_workflow(
+            backend,
+            "wf-calibration-no-side-effects",
+            calibration_pr=9,
+        )
+        self.assertEqual(result.status, "calibrating")
+        self.assertNotIn("open_pr:spec/001", " ".join(backend.calls))
+        self.assertNotIn("post_comment:", " ".join(backend.calls))
+        comment_calls = [c for c in backend.calls if c.startswith("post_comment:")]
+        self.assertEqual(len(comment_calls), 0)
+        self.assertNotIn("run_ticket:", " ".join(backend.calls))
+
+    async def test_calibration_skips_ticket_loop(self) -> None:
+        backend = FakeBackend()
+        result = await self._run_workflow(
+            backend,
+            "wf-calibration-no-tickets",
+            calibration_pr=9,
+        )
+        self.assertEqual(result.status, "calibrating")
+        ticket_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
+        self.assertEqual(len(ticket_calls), 0)
+        self.assertEqual(len(result.tickets), 0)
 
     async def test_blocked_run_updates_existing_pr_without_creating_one(self) -> None:
         backend = FakeBackend(check_plan=["red"])
