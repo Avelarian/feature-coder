@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel
 
-from .constants import BASE_BRANCH, PROTECTED_PATHS, TARGET_REPO
+from .constants import BASE_BRANCH, MAX_ATTEMPTS, PROTECTED_PATHS, TARGET_REPO
 from .errors import (
     GitHubHardError,
     GitHubInfraError,
@@ -26,7 +26,14 @@ from .errors import (
     MissingGitHubTokenError,
 )
 from .file_changes import validate_file_changes
-from .models import AgentRunResult, CheckRun, FileChange, Spec, Ticket
+from .models import (
+    AgentRunResult,
+    CheckRun,
+    FileChange,
+    PreparedBranch,
+    Spec,
+    Ticket,
+)
 
 GITHUB_API = "https://api.github.com"
 PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
@@ -329,10 +336,21 @@ async def write_file_changes(
     return actual_sha
 
 
-async def ensure_branch(base: str, branch: str) -> None:
-    """Create a branch from base if missing and verify its ref."""
+def _branch_attempt(branch: str) -> int:
+    prefix, separator, raw_attempt = branch.rpartition("-a")
+    if not separator or not prefix or not raw_attempt.isdigit():
+        return 0
+    return int(raw_attempt)
+
+
+async def ensure_branch(base: str, branch: str) -> PreparedBranch:
+    """Prepare an attempt from the current base head without rewriting old work.
+
+    An over-cap attempt is returned as a proposal without creating its branch.
+    """
+    attempt = _branch_attempt(branch)
     if branch == base:
-        return
+        return PreparedBranch(name=branch, attempt=attempt)
 
     existing: httpx.Response | None
     try:
@@ -341,8 +359,41 @@ async def ensure_branch(base: str, branch: str) -> None:
         if error.status_code != 404:
             raise
         existing = None
-    if existing is not None:
-        return
+
+    if existing is not None and branch.startswith("ticket/") and attempt > 0:
+        response = await _rest(
+            "GET",
+            f"/repos/{TARGET_REPO}/compare/{base}...{branch}",
+        )
+        comparison = response.json()
+        status = comparison.get("status")
+        if status in ("identical", "ahead"):
+            return PreparedBranch(name=branch, attempt=attempt)
+        if status == "behind" and comparison.get("ahead_by") == 0:
+            await fast_forward(branch, base)
+            return PreparedBranch(name=branch, attempt=attempt)
+        if status != "diverged":
+            raise GitHubVerificationError(
+                f"cannot prepare {branch} from {base}: comparison status {status!r}"
+            )
+
+        prefix = f"{branch.rsplit('-a', 1)[0]}-a"
+        branches = await _rest(
+            "GET",
+            f"/repos/{TARGET_REPO}/branches",
+            params={"per_page": 100},
+        )
+        attempts = [
+            _branch_attempt(str(item.get("name", "")))
+            for item in branches.json()
+            if str(item.get("name", "")).startswith(prefix)
+        ]
+        attempt = max([attempt, *attempts]) + 1
+        branch = f"{prefix}{attempt}"
+        if attempt > MAX_ATTEMPTS:
+            return PreparedBranch(name=branch, attempt=attempt)
+    elif existing is not None:
+        return PreparedBranch(name=branch, attempt=attempt)
 
     base_ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{base}")
     expected_sha = _ref_sha(base_ref)
@@ -357,6 +408,7 @@ async def ensure_branch(base: str, branch: str) -> None:
         raise GitHubVerificationError(
             f"branch {branch} points to {actual_sha}, expected {expected_sha}"
         )
+    return PreparedBranch(name=branch, attempt=attempt)
 
 
 async def fast_forward(

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from .constants import MAX_ATTEMPTS as MAX_ATTEMPTS
 from .models import CheckRun, CheckStatus, Ticket
 
-MAX_ATTEMPTS = 3
 DEFAULT_CAP_EUR = 2.0
 CI_POLL_SECONDS = 60
 CI_TIMEOUT_MINUTES = 30

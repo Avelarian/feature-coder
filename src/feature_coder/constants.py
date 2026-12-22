@@ -8,6 +8,7 @@ import os
 
 TARGET_REPO = os.environ.get("FAMBANK_REPO", "Avelarian/fambank")
 BASE_BRANCH = os.environ.get("FAMBANK_BASE_BRANCH", "main")
+MAX_ATTEMPTS = 3
 
 PROTECTED_PATHS: tuple[str, ...] = (
     "AGENTS.md",

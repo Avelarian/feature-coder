@@ -39,6 +39,19 @@ class AgentRunResult:
 
 
 @dataclass(frozen=True)
+class PreparedBranch:
+    name: str
+    attempt: int
+
+
+@dataclass(frozen=True)
+class IntegrationDiverged:
+    target_sha: str
+    source_sha: str
+    message: str
+
+
+@dataclass(frozen=True)
 class CheckRun:
     name: str
     status: str
@@ -59,7 +72,7 @@ class CheckStatus:
 @dataclass(frozen=True)
 class TicketResult:
     ticket_id: str
-    status: str  # "green" | "blocked"
+    status: str  # "green" | "blocked" | "integration_diverged"
     attempts: int
     commit_sha: str
     report: str
@@ -69,7 +82,7 @@ class TicketResult:
 @dataclass
 class SpecRunResult:
     spec_id: str
-    status: str  # "completed" | "paused_max_tickets" | "blocked" | "capped"
+    status: str  # completed | paused_max_tickets | blocked | capped | integration_diverged
     pr_url: str = ""
     tickets: list[TicketResult] = field(default_factory=list)
     total_cost_eur: float = 0.0
