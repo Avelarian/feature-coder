@@ -4,12 +4,19 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import mistralai.workflows as workflows
+
 from .. import decisions
+from ..costing import UsageReporter, UsageSnapshot
 from ..models import AgentRunResult, Spec, Ticket
-from .heartbeat import heartbeat_activity
+from .heartbeat import emit_heartbeat, heartbeat_await
 
 
-@heartbeat_activity(start_to_close_timeout=timedelta(minutes=decisions.TICKET_TIMEOUT_MINUTES))
+@workflows.activity(
+    start_to_close_timeout=timedelta(minutes=decisions.TICKET_TIMEOUT_MINUTES),
+    heartbeat_timeout=timedelta(seconds=decisions.HEARTBEAT_TIMEOUT_SECONDS),
+    retry_policy_max_attempts=1,
+)
 async def run_ticket(
     spec: Spec,
     ticket: Ticket,
@@ -17,14 +24,31 @@ async def run_ticket(
     attempt: int,
     fix_report: str,
     idempotency_generation: int = 0,
+    spent_before_eur: float = 0.0,
 ) -> AgentRunResult:
     from .. import gitio
+    from ..agent import CODER_MODEL
 
-    return await gitio.run_agent_in_sandbox(
-        spec,
-        ticket,
-        branch,
-        attempt,
-        fix_report,
-        idempotency_generation,
+    reporter: UsageReporter
+
+    def publish(snapshot: UsageSnapshot) -> None:
+        del snapshot
+        emit_heartbeat(reporter.details())
+
+    reporter = UsageReporter(
+        CODER_MODEL,
+        spent_before_eur=spent_before_eur,
+        on_report=publish,
+    )
+    return await heartbeat_await(
+        gitio.run_agent_in_sandbox(
+            spec,
+            ticket,
+            branch,
+            attempt,
+            fix_report,
+            idempotency_generation,
+            usage_reporter=reporter,
+        ),
+        reporter.details,
     )

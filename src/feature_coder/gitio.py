@@ -7,17 +7,20 @@ credentials; the agent returns file changes for the worker to validate and write
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
+import logging
 import os
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
 
 from .constants import BASE_BRANCH, MAX_ATTEMPTS, PROTECTED_PATHS, TARGET_REPO
+from .costing import UsageReporter
 from .errors import (
     GitHubHardError,
     GitHubInfraError,
@@ -32,11 +35,17 @@ from .models import (
     FileChange,
     PreparedBranch,
     Spec,
+    SpecPrUpdate,
     Ticket,
 )
+from .pr_body import render_pr_body
+
+if TYPE_CHECKING:
+    from .agent_hooks import SessionTracker
+
+logger = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
-PRICE_EUR_PER_1M_TOKENS = float(os.environ.get("CODER_PRICE_EUR_PER_1M_TOKENS", "3.0"))
 
 
 def _env_token() -> str:
@@ -508,7 +517,7 @@ def protected_paths_untouched(files: list[str]) -> bool:
     return not any(f == p or f.startswith(p) for f in files for p in PROTECTED_PATHS)
 
 
-async def open_pr(head: str, base: str, title: str, body: str) -> str:
+async def open_pr(head: str, base: str, title: str, update: SpecPrUpdate) -> str:
     """Create or update a PR and return its validated URL."""
     owner = TARGET_REPO.split("/", 1)[0]
     existing = await _rest(
@@ -517,6 +526,11 @@ async def open_pr(head: str, base: str, title: str, body: str) -> str:
         params={"state": "open", "head": f"{owner}:{head}"},
     )
     pulls = existing.json()
+    if not pulls and not update.create:
+        return ""
+    raw_body = pulls[0].get("body") if pulls else None
+    existing_body = raw_body if isinstance(raw_body, str) else None
+    body = render_pr_body(existing_body, update)
     if pulls:
         number = int(pulls[0]["number"])
         response = await _rest(
@@ -531,19 +545,6 @@ async def open_pr(head: str, base: str, title: str, body: str) -> str:
             json={"title": title, "body": body, "head": head, "base": base},
         )
     return _pr_url(response)
-
-
-def _usage_total_tokens(events: list[Any]) -> int:
-    total = 0
-    for event in events:
-        usage = getattr(event, "usage", None)
-        if usage is not None:
-            total += int(getattr(usage, "total_tokens", 0) or 0)
-    return total
-
-
-def _cost_eur(tokens: int) -> float:
-    return tokens * PRICE_EUR_PER_1M_TOKENS / 1_000_000.0
 
 
 class CoderFileChange(BaseModel):
@@ -572,6 +573,39 @@ class CoderOutput(BaseModel):
     infrastructure_error: str = ""
 
 
+async def _final_session_status(session_id: str) -> str:
+    from mistralai import agents
+
+    async for info in agents.list_sessions(host="local"):
+        if info.id == session_id:
+            if info.termination is None:
+                return str(info.status)
+            return f"{info.status} {type(info.termination).__name__}"
+    return "unknown"
+
+
+async def _cancel_agent_session(
+    agent: Any,
+    tracker: SessionTracker,
+    result: Any,
+) -> None:
+    result_session_id = getattr(result, "session_id", None)
+    session_id = tracker.session_id or result_session_id
+    if not isinstance(session_id, str) or not session_id:
+        return
+    try:
+        await agent.session(session_id).cancel()
+        status = await _final_session_status(session_id)
+    except Exception as error:
+        logger.warning(
+            "agent session cleanup failed session_id=%s status=unknown error_type=%s",
+            session_id,
+            type(error).__name__,
+        )
+        return
+    logger.info("agent session cleanup session_id=%s status=%s", session_id, status)
+
+
 async def run_agent_in_sandbox(
     spec: Spec,
     ticket: Ticket,
@@ -579,11 +613,14 @@ async def run_agent_in_sandbox(
     attempt: int,
     fix_report: str,
     idempotency_generation: int = 0,
+    *,
+    usage_reporter: UsageReporter | None = None,
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
     from mistralai import agents
 
-    from .agent import build_coder_agent, project_for_ticket
+    from .agent import CODER_MODEL, build_coder_agent, project_for_ticket
+    from .agent_hooks import SessionTracker
 
     project = project_for_ticket(ticket)
     rust_setup = "rustup component add rustfmt clippy\n" if project == "backend" else ""
@@ -594,31 +631,33 @@ async def run_agent_in_sandbox(
         f"{_repo_url()} /workspace/fambank\n"
         "cd /workspace/fambank\n"
     )
+    reporter = usage_reporter or UsageReporter(CODER_MODEL)
+    tracker = SessionTracker()
     agent = build_coder_agent(
         fix_mode=attempt > 1,
         setup_script=setup,
         project=project,
+        usage_reporter=reporter.report,
+        session_tracker=tracker,
     )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
-    events: list[Any] = []
-
-    async def on_event(event: Any) -> None:
-        events.append(event)
 
     idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
     if idempotency_generation:
         idempotency_key += f"/i{idempotency_generation}"
+    result: Any = None
     with _agent_model_key():
-        result = await agent.run(
-            prompt,
-            output_type=CoderOutput,
-            on_event=on_event,
-            idempotency_key=idempotency_key,
-        )
-        if isinstance(result, (agents.Busy, agents.Running)):
-            raise InfraError("infra: coder turn is still running")
         try:
-            cost_eur = _cost_eur(_usage_total_tokens(events))
+            result = await agent.run(
+                prompt,
+                output_type=CoderOutput,
+                on_event=tracker.on_event,
+                idempotency_key=idempotency_key,
+            )
+            if isinstance(result, (agents.Busy, agents.Running)):
+                raise InfraError("infra: coder turn is still running")
+            reporter.validate()
+            cost_eur = reporter.snapshot().cost_eur
             if isinstance(result, agents.Failed):
                 error = result.error
                 message = f"coder agent turn failed: {error.message}"
@@ -652,9 +691,7 @@ async def run_agent_in_sandbox(
                 cost_eur=cost_eur,
             )
         finally:
-            session_id = getattr(result, "session_id", None)
-            if isinstance(session_id, str) and session_id:
-                await agent.session(session_id).cancel()
+            await asyncio.shield(_cancel_agent_session(agent, tracker, result))
 
 
 def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str) -> str:

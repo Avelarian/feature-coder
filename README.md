@@ -34,6 +34,19 @@ Signals: `tickets_approved` (after tickets.md is approved on the spec branch),
 after `infra_unavailable`. Agent sandbox/tool failures use infrastructure backoff, never
 `questions.md` or `answers`. The `get_status` query returns the current status.
 
+## Usage cost and spec PR
+
+A `PostLlmCall` hook meters input, cached input, and output tokens using an
+explicit per-model EUR price table. Unknown models and missing or zero usage
+after LLM calls fail loudly. Usage snapshots travel in heartbeat details so a
+timeout or retry still counts its cost against `cap_eur`.
+
+The spec PR lists every integrated ticket and a cumulative recorded-cost ledger
+keyed by workflow execution ID. Re-processing an execution replaces its ledger
+entry. Existing PRs are updated on every run; new PRs are created only for
+`completed` and `paused_max_tickets`. Usage before this meter was introduced is
+labelled unmetered.
+
 ## GitHub access and failures
 
 Worker Git operations use REST only with `GITHUB_TOKEN`; a missing token fails
@@ -89,14 +102,20 @@ optional `checks`, and an optional testable `done_when` sentence. Scope and
 - `checks` defaults to `[backend]` for every ticket when omitted. Declare
   `[backend, frontend]` explicitly when frontend is required. Only required
   checks decide the verdict; other red checks are reported as ignored.
-- Sandbox, GitHub 5xx, and CI infrastructure failures use durable exponential
-  backoff (5s base, doubling to a 60s cap) without consuming code attempts. The
-  optional `infra_backoff_base_seconds` workflow input overrides the base.
-  Retry logs include activity, error type, consecutive retry count, and delay.
+- Sandbox, GitHub 5xx, and CI timeouts use durable exponential backoff (5s base,
+  doubling to a 60s cap) without consuming code attempts. The optional
+  `infra_backoff_base_seconds` workflow input overrides the base. Retry logs
+  include activity, error type, consecutive retry count, and delay.
+- Pending or missing CI checks wait on a 60-second workflow timer and consume no
+  infra retries. `ci_timeout_seconds` configures the CI timeout, default 1800.
 - Five consecutive infra failures pause with `infra_unavailable` until `resume`.
-  Tickets have a 60-minute deadline; long activities heartbeat every 30s with a
-  90s heartbeat timeout.
+  The 60-minute ticket deadline stops only new branches, attempts, and sessions;
+  a returned result is always written and checked. Long activities heartbeat
+  immediately and every 30s with a 90s heartbeat timeout.
+- Agent sessions are cancelled on every exit and log their ID and final status.
+  Each completed tool call logs only its name, duration, and ok/error outcome.
 
 ## Layout
 
-See `AGENTS.md`. Decisions in `docs/adr/`, plan in `docs/plan-milestone-1.md`.
+See `AGENTS.md`. Decisions in `docs/adr/`; plans in `docs/plan-milestone-1.md`
+and `docs/plan-stability.md`.

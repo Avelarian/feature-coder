@@ -79,6 +79,16 @@ class TicketResult:
     cost_eur: float
 
 
+@dataclass(frozen=True)
+class SpecPrUpdate:
+    spec_id: str
+    status: str
+    integrated_ticket_ids: tuple[str, ...]
+    execution_id: str
+    run_cost_eur: float
+    create: bool
+
+
 @dataclass
 class SpecRunResult:
     spec_id: str

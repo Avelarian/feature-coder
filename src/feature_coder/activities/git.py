@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from ..errors import GitHubHardError
-from ..models import FileChange, IntegrationDiverged, PreparedBranch
+from ..models import FileChange, IntegrationDiverged, PreparedBranch, SpecPrUpdate
 from .heartbeat import heartbeat_activity
 
 
@@ -74,10 +74,10 @@ async def write_file_activity(path: str, content: str, branch: str, message: str
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
-async def open_pr_activity(head: str, base: str, title: str, body: str) -> str:
+async def open_pr_activity(head: str, base: str, title: str, update: SpecPrUpdate) -> str:
     from .. import gitio
 
-    return await gitio.open_pr(head, base, title, body)
+    return await gitio.open_pr(head, base, title, update)
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))

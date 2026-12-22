@@ -9,7 +9,7 @@ from .models import CheckRun, CheckStatus, Ticket
 
 DEFAULT_CAP_EUR = 2.0
 CI_POLL_SECONDS = 60
-CI_TIMEOUT_MINUTES = 30
+CI_TIMEOUT_SECONDS = 30 * 60
 MAX_CONSECUTIVE_INFRA_FAILURES = 5
 INFRA_BACKOFF_BASE_SECONDS = 5
 INFRA_BACKOFF_CAP_SECONDS = 60
@@ -81,6 +81,11 @@ def evaluate_checks(runs: Sequence[CheckRun], required: tuple[str, ...]) -> Chec
 def validate_max_tickets(max_tickets: int | None) -> None:
     if max_tickets is not None and max_tickets < 1:
         raise ValueError("max_tickets must be positive")
+
+
+def validate_ci_timeout_seconds(ci_timeout_seconds: int) -> None:
+    if ci_timeout_seconds < 1:
+        raise ValueError("ci_timeout_seconds must be positive")
 
 
 def is_capped(spent_eur: float, cap_eur: float) -> bool:

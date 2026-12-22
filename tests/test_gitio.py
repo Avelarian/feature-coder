@@ -16,7 +16,7 @@ from feature_coder.errors import (
     MissingGitHubTokenError,
 )
 from feature_coder.gitio import _rest
-from feature_coder.models import IntegrationDiverged, PreparedBranch, Spec, Ticket
+from feature_coder.models import IntegrationDiverged, PreparedBranch, Spec, SpecPrUpdate, Ticket
 
 
 def response(status_code: int, text: str) -> httpx.Response:
@@ -32,6 +32,17 @@ def json_response(payload: Any, status_code: int = 200) -> httpx.Response:
         status_code,
         json=payload,
         request=httpx.Request("GET", "https://api.github.com/test"),
+    )
+
+
+def pr_update(*, create: bool = True) -> SpecPrUpdate:
+    return SpecPrUpdate(
+        spec_id="001",
+        status="paused_max_tickets" if create else "blocked",
+        integrated_ticket_ids=("T1",),
+        execution_id="run-1",
+        run_cost_eur=0.1,
+        create=create,
     )
 
 
@@ -469,7 +480,7 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
         url = "https://github.com/Avelarian/fambank/pull/7"
         rest = AsyncMock(
             side_effect=[
-                json_response([{"number": 7, "html_url": url}]),
+                json_response([{"number": 7, "html_url": url, "body": "Total cost: EUR 0.2500"}]),
                 json_response({"number": 7, "html_url": url}),
             ]
         )
@@ -477,12 +488,34 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
             patch.object(gitio, "_rest", rest),
         ):
-            result = await gitio.open_pr("spec/001", "main", "title", "body")
+            result = await gitio.open_pr("spec/001", "main", "title", pr_update())
 
         self.assertEqual(result, url)
         self.assertEqual(rest.await_count, 2)
         self.assertEqual(rest.await_args_list[1].args[0], "PATCH")
         self.assertTrue(rest.await_args_list[1].args[1].endswith("/pulls/7"))
+        body = rest.await_args_list[1].kwargs["json"]["body"]
+        self.assertIn("Total recorded cost: EUR 0.3500", body)
+
+    async def test_open_pr_does_not_create_when_update_is_existing_only(self) -> None:
+        rest = AsyncMock(side_effect=[json_response([])])
+        update = SpecPrUpdate(
+            spec_id="001",
+            status="blocked",
+            integrated_ticket_ids=("T1",),
+            execution_id="run-1",
+            run_cost_eur=0.1,
+            create=False,
+        )
+
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
+            patch.object(gitio, "_rest", rest),
+        ):
+            result = await gitio.open_pr("spec/001", "main", "title", update)
+
+        self.assertEqual(result, "")
+        self.assertEqual(rest.await_count, 1)
 
     async def test_open_pr_rejects_invalid_url(self) -> None:
         rest = AsyncMock(
@@ -496,7 +529,7 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
             patch.object(gitio, "_rest", rest),
         ):
             with self.assertRaises(GitHubVerificationError):
-                await gitio.open_pr("spec/001", "main", "title", "body")
+                await gitio.open_pr("spec/001", "main", "title", pr_update())
 
     async def test_repo_url_contains_no_credentials(self) -> None:
         with patch.dict(os.environ, {"GITHUB_TOKEN": "secret-token"}):

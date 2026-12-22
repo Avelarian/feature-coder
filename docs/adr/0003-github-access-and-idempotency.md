@@ -16,6 +16,13 @@ worker-written SHA, and fails unless the target ref subsequently matches that
 SHA. `open_pr` creates or updates the PR for the head branch and returns only a
 validated HTTPS GitHub PR URL. `write_text` is a no-op when content is unchanged.
 
+The spec PR body lists every integrated ticket and keeps one recorded-cost ledger
+entry per stable workflow execution ID. Merging the same execution replaces its
+entry rather than adding it again, making body updates idempotent across activity
+retries and workflow replay. Existing PRs are updated on every run; new PRs are
+created only for `completed` and `paused_max_tickets`. Costs recorded before the
+stability meter are explicitly labelled unmetered.
+
 The coding sandbox runs Git only for a public clone and local inspection. It has
 no `GitHubBinding`, GitHub PAT, or push credentials in its environment, prompts,
 or setup scripts. Worker Git operations have no sandbox fallback.
