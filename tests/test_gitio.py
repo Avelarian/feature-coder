@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 
 from feature_coder import gitio
+from feature_coder.activities.git import fast_forward_activity
 from feature_coder.constants import BASE_BRANCH
 from feature_coder.errors import (
     GitHubHardError,
@@ -15,7 +16,7 @@ from feature_coder.errors import (
     MissingGitHubTokenError,
 )
 from feature_coder.gitio import _rest
-from feature_coder.models import Spec, Ticket
+from feature_coder.models import IntegrationDiverged, PreparedBranch, Spec, Ticket
 
 
 def response(status_code: int, text: str) -> httpx.Response:
@@ -205,10 +206,102 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}),
             patch.object(gitio, "_rest", rest),
         ):
-            await gitio.ensure_branch("main", "ticket/001-T4-a1")
+            result = await gitio.ensure_branch("main", "ticket/001-T4-a1")
 
+        self.assertEqual(
+            result,
+            PreparedBranch(name="ticket/001-T4-a1", attempt=1),
+        )
         self.assertEqual(rest.await_count, 4)
         self.assertEqual(rest.await_args_list[2].args[0], "POST")
+
+    async def test_ensure_branch_fast_forwards_empty_branch_behind_spec(self) -> None:
+        branch = "ticket/001-T4-a1"
+        rest = AsyncMock(
+            side_effect=[
+                json_response({"name": branch}),
+                json_response({"status": "behind", "ahead_by": 0, "behind_by": 2}),
+                ref_response("spec-sha"),
+                json_response({}),
+                ref_response("spec-sha"),
+            ]
+        )
+
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ensure_branch("spec/001", branch)
+
+        self.assertEqual(result, PreparedBranch(name=branch, attempt=1))
+        patch_call = rest.await_args_list[3]
+        self.assertEqual(patch_call.args[0], "PATCH")
+        self.assertEqual(patch_call.kwargs["json"], {"sha": "spec-sha", "force": False})
+
+    async def test_ensure_branch_starts_new_attempt_for_diverged_branch(self) -> None:
+        branch = "ticket/001-T4-a1"
+        rest = AsyncMock(
+            side_effect=[
+                json_response({"name": branch}),
+                json_response({"status": "diverged", "ahead_by": 1, "behind_by": 2}),
+                json_response([{"name": branch}]),
+                ref_response("spec-sha"),
+                json_response({}),
+                ref_response("spec-sha"),
+            ]
+        )
+
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ensure_branch("spec/001", branch)
+
+        self.assertEqual(
+            result,
+            PreparedBranch(name="ticket/001-T4-a2", attempt=2),
+        )
+        create_call = rest.await_args_list[4]
+        self.assertEqual(create_call.args[0], "POST")
+        self.assertEqual(
+            create_call.kwargs["json"],
+            {"ref": "refs/heads/ticket/001-T4-a2", "sha": "spec-sha"},
+        )
+
+    async def test_ensure_branch_does_not_create_over_cap_attempt(self) -> None:
+        branch = "ticket/001-T4-a3"
+        rest = AsyncMock(
+            side_effect=[
+                json_response({"name": branch}),
+                json_response({"status": "diverged", "ahead_by": 1, "behind_by": 2}),
+                json_response(
+                    [
+                        {"name": "ticket/001-T4-a1"},
+                        {"name": "ticket/001-T4-a2"},
+                        {"name": branch},
+                    ]
+                ),
+            ]
+        )
+
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ensure_branch("spec/001", branch)
+
+        self.assertEqual(
+            result,
+            PreparedBranch(name="ticket/001-T4-a4", attempt=4),
+        )
+        self.assertEqual(rest.await_count, 3)
+        self.assertTrue(all(call.args[0] == "GET" for call in rest.await_args_list))
+
+    async def test_ensure_branch_reuses_branch_with_current_spec_base(self) -> None:
+        branch = "ticket/001-T4-a1"
+        rest = AsyncMock(
+            side_effect=[
+                json_response({"name": branch}),
+                json_response({"status": "ahead", "ahead_by": 1, "behind_by": 0}),
+            ]
+        )
+
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ensure_branch("spec/001", branch)
+
+        self.assertEqual(result, PreparedBranch(name=branch, attempt=1))
+        self.assertEqual(rest.await_count, 2)
 
     async def test_fast_forward_refusal_is_hard_error(self) -> None:
         rest = AsyncMock(side_effect=[ref_response("source-sha"), hard_error(422, "refused")])
@@ -295,6 +388,45 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
             patch_call.kwargs["json"],
             {"sha": "written-sha", "force": False},
         )
+
+    async def test_fast_forward_activity_returns_divergence_with_both_shas(self) -> None:
+        error = GitHubHardError(
+            "GitHub PATCH ref failed with 422: Update is not a fast forward",
+            status_code=422,
+            body_excerpt="Update is not a fast forward",
+        )
+        with (
+            patch.object(gitio, "fast_forward", AsyncMock(side_effect=error)),
+            patch.object(
+                gitio,
+                "commit_sha",
+                AsyncMock(side_effect=["spec-sha", "ticket-sha"]),
+            ),
+        ):
+            result = await fast_forward_activity(
+                "spec/001",
+                "ticket/001-T4-a1",
+                "ticket-sha",
+            )
+
+        self.assertEqual(
+            result,
+            IntegrationDiverged(
+                target_sha="spec-sha",
+                source_sha="ticket-sha",
+                message=str(error),
+            ),
+        )
+
+    async def test_fast_forward_activity_reraises_other_422_errors(self) -> None:
+        error = GitHubHardError(
+            "GitHub PATCH ref failed with 422: validation failed",
+            status_code=422,
+            body_excerpt="validation failed",
+        )
+        with patch.object(gitio, "fast_forward", AsyncMock(side_effect=error)):
+            with self.assertRaises(GitHubHardError):
+                await fast_forward_activity("spec/001", "ticket/001-T4-a1")
 
     async def test_write_text_reads_back_commit_head(self) -> None:
         content = base64.b64encode(b"old content").decode()

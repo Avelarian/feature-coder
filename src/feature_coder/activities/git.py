@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from ..models import FileChange
+from ..errors import GitHubHardError
+from ..models import FileChange, IntegrationDiverged, PreparedBranch
 from .heartbeat import heartbeat_activity
 
 
@@ -16,10 +17,10 @@ async def check_github_token_activity() -> None:
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
-async def ensure_branch_activity(base: str, branch: str) -> None:
+async def ensure_branch_activity(base: str, branch: str) -> PreparedBranch:
     from .. import gitio
 
-    await gitio.ensure_branch(base, branch)
+    return await gitio.ensure_branch(base, branch)
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
@@ -46,10 +47,23 @@ async def fast_forward_activity(
     target_branch: str,
     source_branch: str,
     expected_sha: str | None = None,
-) -> None:
+) -> IntegrationDiverged | None:
     from .. import gitio
 
-    await gitio.fast_forward(target_branch, source_branch, expected_sha)
+    try:
+        await gitio.fast_forward(target_branch, source_branch, expected_sha)
+    except GitHubHardError as error:
+        normalized = str(error).lower().replace("-", " ")
+        if error.status_code != 422 or "fast forward" not in normalized:
+            raise
+        target_sha = await gitio.commit_sha(target_branch)
+        source_sha = await gitio.commit_sha(source_branch)
+        return IntegrationDiverged(
+            target_sha=target_sha,
+            source_sha=source_sha,
+            message=str(error),
+        )
+    return None
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))

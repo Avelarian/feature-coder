@@ -26,6 +26,19 @@ from opening duplicates. While a spec is unmerged, integration checks ignore
 attempt branches identical to `main`, so a failed setup-only attempt does not
 mark its ticket complete.
 
+Every attempt starts from the current `spec/<id>` head. An empty attempt branch
+behind that head is fast-forwarded with `force: false`; a branch whose base is
+current is reused. A diverged branch is preserved and a new, highest-numbered
+attempt branch is created from the spec head instead. Attempts above the
+three-attempt cap are proposed but not created, and the workflow blocks before
+calling the agent.
+
+A GitHub 422 saying the integration update is not a fast forward produces
+`integration_diverged`, not an execution failure. The result reports the target
+and source SHAs, preserves the green branch and its cost, excludes the current
+attempt from the attempt count, and opens no spec PR. Automated merging remains
+out of scope; other 422 errors remain hard failures.
+
 ## Atomic file-change amendment
 
 The ADR 0005 writer is wired into the agent/workflow path: validated structured

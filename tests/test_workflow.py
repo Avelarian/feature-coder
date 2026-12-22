@@ -19,7 +19,16 @@ from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 from feature_coder.errors import GitHubHardError, GitHubInfraError, InfraError
-from feature_coder.models import AgentRunResult, CheckRun, FileChange, Spec, SpecRunResult, Ticket
+from feature_coder.models import (
+    AgentRunResult,
+    CheckRun,
+    FileChange,
+    IntegrationDiverged,
+    PreparedBranch,
+    Spec,
+    SpecRunResult,
+    Ticket,
+)
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 SPEC = Spec(spec_id="001", title="Family bank core", status="draft", body="Body with breakdown")
@@ -102,6 +111,8 @@ class FakeBackend:
         run_infra_plan: list[Exception] | None = None,
         agent_infra_plan: list[str] | None = None,
         token_error: Exception | None = None,
+        prepared_branch: PreparedBranch | None = None,
+        diverged: IntegrationDiverged | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
@@ -109,6 +120,8 @@ class FakeBackend:
         self.run_infra_plan = list(run_infra_plan or [])
         self.agent_infra_plan = list(agent_infra_plan or [])
         self.token_error = token_error
+        self.prepared_branch = prepared_branch
+        self.diverged = diverged
         self.questions = questions
         self.cost = cost
         self.integrated = integrated or set()
@@ -172,8 +185,12 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         return "sha"
 
     @act
-    async def ensure_branch_activity(base: str, branch: str) -> None:
+    async def ensure_branch_activity(base: str, branch: str) -> PreparedBranch:
         backend.calls.append(f"ensure_branch:{branch}")
+        if base == "spec/001" and backend.prepared_branch is not None:
+            return backend.prepared_branch
+        attempt = int(branch.rsplit("-a", 1)[1]) if "-a" in branch else 0
+        return PreparedBranch(name=branch, attempt=attempt)
 
     @act
     async def run_ticket(
@@ -277,9 +294,10 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         target: str,
         source: str,
         expected_sha: str | None = None,
-    ) -> None:
+    ) -> IntegrationDiverged | None:
         backend.calls.append(f"ff:{source}->{target}")
         backend.calls.append(f"ff_sha:{expected_sha}")
+        return backend.diverged
 
     @act
     async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
@@ -584,6 +602,72 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(call.startswith("write_changes:") for call in backend.calls))
         self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
         self.assertNotIn("questions.md", backend.written)
+
+    async def test_prepared_attempt_branch_is_used(self) -> None:
+        backend = FakeBackend(prepared_branch=PreparedBranch(name="ticket/001-T1-a2", attempt=2))
+
+        result = await self._run_workflow(
+            backend,
+            "wf-prepared-branch",
+            max_tickets=1,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "paused_max_tickets")
+        self.assertEqual(result.tickets[0].attempts, 2)
+        self.assertIn("run_ticket:T1:a2", backend.calls)
+        self.assertNotIn("run_ticket:T1:a1", backend.calls)
+        self.assertIn(
+            "write_changes:ticket/001-T1-a2:feature-coder-write/001/T1/a2",
+            backend.calls,
+        )
+
+    async def test_prepared_attempt_above_cap_blocks_before_agent_run(self) -> None:
+        backend = FakeBackend(prepared_branch=PreparedBranch(name="ticket/001-T1-a4", attempt=4))
+
+        result = await self._run_workflow(
+            backend,
+            "wf-prepared-branch-over-cap",
+            max_tickets=1,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.pr_url, "")
+        self.assertEqual(result.tickets[0].status, "blocked")
+        self.assertEqual(result.tickets[0].attempts, 0)
+        self.assertIn("3-attempt limit", result.tickets[0].report)
+        self.assertFalse(any(call.startswith("run_ticket:") for call in backend.calls))
+        self.assertFalse(any(call.startswith("write_changes:") for call in backend.calls))
+        self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
+
+    async def test_integration_divergence_returns_status_and_both_shas(self) -> None:
+        source_sha = "written-sha-ticket/001-T1-a1"
+        backend = FakeBackend(
+            diverged=IntegrationDiverged(
+                target_sha="spec-sha",
+                source_sha=source_sha,
+                message="Update is not a fast forward",
+            )
+        )
+
+        result = await self._run_workflow(
+            backend,
+            "wf-integration-diverged",
+            max_tickets=1,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "integration_diverged")
+        self.assertEqual(result.pr_url, "")
+        ticket = result.tickets[0]
+        self.assertEqual(ticket.status, "integration_diverged")
+        self.assertEqual(ticket.attempts, 0)
+        self.assertEqual(ticket.commit_sha, source_sha)
+        self.assertIn("spec-sha", ticket.report)
+        self.assertIn(source_sha, ticket.report)
+        self.assertIn("integration_diverged", ticket.report)
+        self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
 
     async def test_fail_fix_then_green(self) -> None:
         backend = FakeBackend(check_plan=["red", "red", "green"])

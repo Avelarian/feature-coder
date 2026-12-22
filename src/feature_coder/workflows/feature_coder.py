@@ -173,9 +173,37 @@ class FeatureCoderWorkflow:
                         cost_eur=cost,
                     ),
                 )
-            attempt = attempts + 1
-            branch = f"ticket/{spec.spec_id}-{ticket.id}-a{attempt}"
-            await self._call(ensure_branch_activity, spec_branch, branch)
+            requested_attempt = attempts + 1
+            requested_branch = f"ticket/{spec.spec_id}-{ticket.id}-a{requested_attempt}"
+            prepared = await self._call(
+                ensure_branch_activity,
+                spec_branch,
+                requested_branch,
+            )
+            branch = prepared.name
+            attempt = prepared.attempt
+            if attempt < requested_attempt:
+                raise RuntimeError(
+                    f"prepared branch {branch} has attempt {attempt}, "
+                    f"expected at least {requested_attempt}"
+                )
+            if attempt > decisions.MAX_ATTEMPTS:
+                self._ticket_deadline = None
+                return TicketOutcome(
+                    status="blocked",
+                    cost=cost,
+                    ticket_result=TicketResult(
+                        ticket_id=ticket.id,
+                        status="blocked",
+                        attempts=attempts,
+                        commit_sha="",
+                        report=(
+                            f"prepared branch {branch} exceeds the "
+                            f"{decisions.MAX_ATTEMPTS}-attempt limit; no agent run started"
+                        ),
+                        cost_eur=cost,
+                    ),
+                )
 
             def run_ticket_args(
                 generation: int,
@@ -243,8 +271,34 @@ class FeatureCoderWorkflow:
                 self._answers = None
             action = decisions.next_action(ok, attempts)
             if action == "next":
-                await self._call(fast_forward_activity, spec_branch, branch, written_sha)
+                divergence = await self._call(
+                    fast_forward_activity,
+                    spec_branch,
+                    branch,
+                    written_sha,
+                )
                 self._ticket_deadline = None
+                if divergence is not None:
+                    return TicketOutcome(
+                        status="integration_diverged",
+                        cost=cost,
+                        ticket_result=TicketResult(
+                            ticket_id=ticket.id,
+                            status="integration_diverged",
+                            attempts=attempt - 1,
+                            commit_sha=written_sha,
+                            report=self._report(
+                                f"integration_diverged: target {spec_branch} is "
+                                f"{divergence.target_sha}; source {branch} is "
+                                f"{divergence.source_sha}. The green branch is preserved; "
+                                "automated merging is out of scope.",
+                                divergence.message,
+                                run.report,
+                                check.log,
+                            ),
+                            cost_eur=cost,
+                        ),
+                    )
                 return TicketOutcome(
                     status="green",
                     cost=cost,
