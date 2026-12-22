@@ -427,7 +427,22 @@ async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> b
         params={"per_page": 100},
     )
     candidates = [branch["name"] for branch in response.json() if branch["name"].startswith(prefix)]
+    if not candidates:
+        return False
+    spec_comparison = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/compare/{BASE_BRANCH}...{spec_branch}",
+    )
+    spec_in_base = spec_comparison.json().get("status") in ("behind", "identical")
     for branch in sorted(candidates, reverse=True):
+        if not spec_in_base:
+            base_comparison = await _rest(
+                "GET",
+                f"/repos/{TARGET_REPO}/compare/{BASE_BRANCH}...{branch}",
+            )
+            base = base_comparison.json()
+            if base.get("status") == "identical" and base.get("ahead_by") == 0:
+                continue
         comparison = await _rest(
             "GET",
             f"/repos/{TARGET_REPO}/compare/{spec_branch}...{branch}",
