@@ -19,6 +19,7 @@ from ..activities import (
     check_github_token_activity,
     ensure_branch_activity,
     fast_forward_activity,
+    judge_ticket,
     load_spec,
     open_pr_activity,
     poll_checks,
@@ -34,6 +35,7 @@ from ..errors import heartbeat_attempt_cost, is_infra_error, root_error
 from ..models import (
     AgentRunResult,
     CheckStatus,
+    JudgeResult,
     Spec,
     SpecPrUpdate,
     SpecRunResult,
@@ -286,7 +288,40 @@ class FeatureCoderWorkflow:
             )
             check = await self._poll_ci(written_sha, decisions.required_checks(ticket))
             protected_ok = await self._call(protected_check, spec_branch, written_sha)
-            ok = check.state == "green" and protected_ok
+
+            judge_result: JudgeResult | None = None
+            if check.state == "green" and protected_ok:
+                judge_result = await self._call(
+                    judge_ticket,
+                    spec,
+                    ticket,
+                    spec_branch,
+                    branch,
+                    check.log,
+                    run.report,
+                    spent_so_far + cost_state["eur"],
+                )
+                cost_state["eur"] += judge_result.cost_eur
+                if decisions.is_capped(spent_so_far + cost_state["eur"], cap_eur):
+                    self._ticket_deadline = None
+                    return TicketOutcome(
+                        status="capped",
+                        cost=cost_state["eur"],
+                        ticket_result=TicketResult(
+                            ticket_id=ticket.id,
+                            status="blocked",
+                            attempts=attempts,
+                            commit_sha=written_sha,
+                            report="cost cap reached after judge",
+                            cost_eur=cost_state["eur"],
+                        ),
+                    )
+
+            ok = (
+                check.state == "green"
+                and protected_ok
+                and (judge_result is None or judge_result.coherent)
+            )
             if run.questions:
                 await self._call(
                     write_spec_file,
@@ -360,6 +395,8 @@ class FeatureCoderWorkflow:
                 )
             if check.state == "red":
                 fix_report = f"CI failed. Failing job log excerpt:\n{check.log}\n" + run.report
+            elif judge_result is not None and not judge_result.coherent:
+                fix_report = f"AI judge found incoherence:\n{judge_result.feedback}\n" + run.report
             else:
                 fix_report = run.report
         raise RuntimeError("unreachable")

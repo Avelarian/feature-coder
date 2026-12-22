@@ -11,6 +11,7 @@ from .git import (
     write_file_activity,
     write_file_changes_activity,
 )
+from .review import judge_ticket
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "draft_tickets",
     "ensure_branch_activity",
     "fast_forward_activity",
+    "judge_ticket",
     "load_spec",
     "open_pr_activity",
     "poll_checks",
