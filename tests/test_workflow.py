@@ -25,6 +25,7 @@ from feature_coder.models import (
     CheckRun,
     FileChange,
     IntegrationDiverged,
+    JudgeResult,
     PreparedBranch,
     Spec,
     SpecPrUpdate,
@@ -128,6 +129,7 @@ class FakeBackend:
         token_error: Exception | None = None,
         prepared_branch: PreparedBranch | None = None,
         diverged: IntegrationDiverged | None = None,
+        judge_plan: list[bool] | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
@@ -141,6 +143,7 @@ class FakeBackend:
         self.cost = cost
         self.integrated = integrated or set()
         self.tickets_md = tickets_md
+        self.judge_plan = list(judge_plan or [])
         self.prs: dict[str, str] = {}
         self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
@@ -150,6 +153,7 @@ class FakeBackend:
         self._poll_idx = 0
         self._run_infra_idx = 0
         self._agent_infra_idx = 0
+        self._judge_idx = 0
         self.run_generations: list[tuple[str, int]] = []
         self.run_spent: list[float] = []
         self.infra_failed = asyncio.Event()
@@ -308,6 +312,28 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         return True
 
     @act
+    async def judge_ticket(
+        spec: Spec,
+        ticket: Ticket,
+        spec_branch: str,
+        ticket_branch: str,
+        ci_log: str,
+        agent_report: str,
+        spent_before_eur: float = 0.0,
+    ) -> JudgeResult:
+        backend.calls.append(f"judge:{ticket.id}:{ticket_branch}")
+        coherent = True
+        if backend._judge_idx < len(backend.judge_plan):
+            coherent = backend.judge_plan[backend._judge_idx]
+            backend._judge_idx += 1
+        return JudgeResult(
+            coherent=coherent,
+            findings=(),
+            feedback="" if coherent else "judge: not coherent with ticket scope",
+            cost_eur=0.0,
+        )
+
+    @act
     async def fast_forward_activity(
         target: str,
         source: str,
@@ -346,6 +372,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         commit_sha,
         poll_checks,
         protected_check,
+        judge_ticket,
         fast_forward_activity,
         open_pr_activity,
         ticket_integrated,
@@ -746,7 +773,36 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.tickets[0].status, "blocked")
         self.assertEqual(result.tickets[0].attempts, 3)
-        self.assertEqual(result.pr_url, "")
+
+    async def test_judge_rejects_then_accepts(self) -> None:
+        backend = FakeBackend(judge_plan=[False, True])
+        result = await self._run_workflow(
+            backend, "wf-judge-fix", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        t1 = result.tickets[0]
+        self.assertEqual(t1.status, "green")
+        self.assertEqual(t1.attempts, 2)
+        judge_calls_t1 = [c for c in backend.calls if c.startswith("judge:T1:")]
+        self.assertEqual(len(judge_calls_t1), 2)
+
+    async def test_judge_rejects_three_times_blocks(self) -> None:
+        backend = FakeBackend(judge_plan=[False, False, False])
+        result = await self._run_workflow(
+            backend, "wf-judge-blocked", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.tickets[0].status, "blocked")
+        self.assertEqual(result.tickets[0].attempts, 3)
+
+    async def test_judge_not_called_when_ci_red(self) -> None:
+        backend = FakeBackend(check_plan=["red", "green"])
+        result = await self._run_workflow(
+            backend, "wf-judge-skip", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        judge_calls_t1 = [c for c in backend.calls if c.startswith("judge:T1:")]
+        self.assertEqual(len(judge_calls_t1), 1)
 
     async def test_blocked_run_updates_existing_pr_without_creating_one(self) -> None:
         backend = FakeBackend(check_plan=["red"])

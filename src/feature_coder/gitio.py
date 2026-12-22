@@ -33,6 +33,8 @@ from .models import (
     AgentRunResult,
     CheckRun,
     FileChange,
+    Finding,
+    JudgeResult,
     PreparedBranch,
     Spec,
     SpecPrUpdate,
@@ -573,6 +575,29 @@ class CoderOutput(BaseModel):
     infrastructure_error: str = ""
 
 
+class JudgeFinding(BaseModel):
+    severity: str
+    file: str
+    line: int
+    message: str
+
+
+class JudgeOutput(BaseModel):
+    coherent: bool
+    findings: list[JudgeFinding]
+    feedback: str
+
+
+async def get_diff(base: str, head: str) -> str:
+    """Unified diff text between two branches via the GitHub compare API."""
+    response = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/compare/{base}...{head}",
+        headers={"Accept": "application/vnd.github.diff"},
+    )
+    return response.text
+
+
 async def _final_session_status(session_id: str) -> str:
     from mistralai import agents
 
@@ -727,3 +752,83 @@ report = what you did and the test results,
 questions = spec ambiguity questions for the user, else "".
 infrastructure_error = sandbox or tool infrastructure failure details, else "".
 """
+
+
+async def run_judge(
+    spec: Spec,
+    ticket: Ticket,
+    spec_branch: str,
+    ticket_branch: str,
+    ci_log: str,
+    agent_report: str,
+    *,
+    usage_reporter: UsageReporter | None = None,
+) -> JudgeResult:
+    """Run the AI judge on a ticket's diff. Single LLM call, no sandbox."""
+    from mistralai import agents
+
+    from .agent_hooks import SessionTracker
+    from .review import JUDGE_MODEL, build_judge_agent, build_judge_prompt
+
+    reporter = usage_reporter or UsageReporter(JUDGE_MODEL)
+    tracker = SessionTracker()
+    agent = build_judge_agent(
+        usage_reporter=reporter.report,
+        session_tracker=tracker,
+    )
+    diff = await get_diff(spec_branch, ticket_branch)
+    prompt = build_judge_prompt(
+        spec_body=spec.body,
+        ticket_id=ticket.id,
+        ticket_title=ticket.title,
+        ticket_scope=ticket.scope,
+        ticket_done_when=ticket.done_when,
+        diff=diff,
+        ci_log=ci_log,
+        agent_report=agent_report,
+    )
+
+    idempotency_key = f"feature-coder-judge/{spec.spec_id}/{ticket.id}/{ticket_branch}"
+    result: Any = None
+    with _agent_model_key():
+        try:
+            result = await agent.run(
+                prompt,
+                output_type=JudgeOutput,
+                on_event=tracker.on_event,
+                idempotency_key=idempotency_key,
+            )
+            if isinstance(result, (agents.Busy, agents.Running)):
+                raise InfraError("infra: judge turn is still running")
+            reporter.validate()
+            cost_eur = reporter.snapshot().cost_eur
+            if isinstance(result, agents.Failed):
+                error = result.error
+                message = f"judge agent turn failed: {error.message}"
+                if error.retryable or error.code in _AGENT_INFRA_ERROR_CODES:
+                    return JudgeResult(
+                        coherent=False,
+                        findings=(),
+                        feedback=message,
+                        cost_eur=cost_eur,
+                    )
+                raise RuntimeError(message)
+            output = getattr(result, "output", None)
+            if not isinstance(output, JudgeOutput):
+                raise RuntimeError(f"judge did not return structured output: {result!r}")
+            return JudgeResult(
+                coherent=output.coherent,
+                findings=tuple(
+                    Finding(
+                        severity=f.severity,
+                        file=f.file,
+                        line=f.line,
+                        message=f.message,
+                    )
+                    for f in output.findings
+                ),
+                feedback=output.feedback,
+                cost_eur=cost_eur,
+            )
+        finally:
+            await asyncio.shield(_cancel_agent_session(agent, tracker, result))

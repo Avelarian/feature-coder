@@ -93,6 +93,23 @@ class SpecPrUpdate:
 class SpecRunResult:
     spec_id: str
     status: str  # completed | paused_max_tickets | blocked | capped | integration_diverged
+    # | verify_failed | awaiting_human_merge
     pr_url: str = ""
     tickets: list[TicketResult] = field(default_factory=list)
     total_cost_eur: float = 0.0
+
+
+@dataclass(frozen=True)
+class Finding:
+    severity: str  # "info" | "warning" | "error"
+    file: str
+    line: int
+    message: str
+
+
+@dataclass(frozen=True)
+class JudgeResult:
+    coherent: bool
+    findings: tuple[Finding, ...]
+    feedback: str
+    cost_eur: float = 0.0
