@@ -22,6 +22,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 from feature_coder.errors import GitHubHardError, GitHubInfraError, InfraError
 from feature_coder.models import (
     AgentRunResult,
+    ApproverResult,
     CheckRun,
     FileChange,
     IntegrationDiverged,
@@ -133,6 +134,7 @@ class FakeBackend:
         diverged: IntegrationDiverged | None = None,
         judge_plan: list[bool] | None = None,
         verify_static_ok: bool = True,
+        approver_approved: bool = True,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
@@ -148,6 +150,7 @@ class FakeBackend:
         self.tickets_md = tickets_md
         self.judge_plan = list(judge_plan or [])
         self.verify_static_ok = verify_static_ok
+        self.approver_approved = approver_approved
         self.prs: dict[str, str] = {}
         self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
@@ -382,6 +385,32 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         backend.calls.append(f"post_comment:{pr_url}")
 
     @act
+    async def approve_and_merge_activity(
+        spec: Spec,
+        tickets_md: str,
+        spec_branch: str,
+        pr_url: str,
+        standards_summary: str,
+        standards_findings: str,
+        spec_summary: str,
+        spec_findings: str,
+        danger_level: str,
+        danger_reasons: str,
+        ci_state: str,
+        auto_merge: bool,
+        spent_before_eur: float = 0.0,
+    ) -> ApproverResult:
+        backend.calls.append(f"approver:auto_merge={auto_merge}")
+        approved = backend.approver_approved
+        merged = approved and auto_merge and danger_level == "low" and ci_state == "green"
+        return ApproverResult(
+            approved=approved,
+            merged=merged,
+            comments="approver: looks good" if approved else "approver: not safe to merge",
+            cost_eur=0.0,
+        )
+
+    @act
     async def fast_forward_activity(
         target: str,
         source: str,
@@ -425,6 +454,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         read_text_activity,
         review_axis,
         post_pr_comment_activity,
+        approve_and_merge_activity,
         fast_forward_activity,
         open_pr_activity,
         ticket_integrated,
@@ -440,6 +470,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         max_tickets: int | None = None,
         infra_backoff_base_seconds: int | None = None,
         ci_timeout_seconds: int | None = None,
+        auto_merge: bool = False,
         signal_after_start: Any = None,
     ) -> SpecRunResult:
         env = await WorkflowEnvironment.start_time_skipping()
@@ -465,6 +496,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                             input_data["infra_backoff_base_seconds"] = infra_backoff_base_seconds
                         if ci_timeout_seconds is not None:
                             input_data["ci_timeout_seconds"] = ci_timeout_seconds
+                        if auto_merge:
+                            input_data["auto_merge"] = auto_merge
                         handle: Any = await client.start_workflow(
                             wf_cls,
                             input_data,
@@ -926,6 +959,35 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "verify_failed")
         self.assertNotIn("review_axis:standards", backend.calls)
         self.assertNotIn("review_axis:spec", backend.calls)
+
+    async def test_approver_runs_after_review(self) -> None:
+        backend = FakeBackend()
+        result = await self._run_workflow(
+            backend, "wf-approver", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        approver_calls = [c for c in backend.calls if c.startswith("approver:")]
+        self.assertEqual(len(approver_calls), 1)
+        self.assertIn("approver:auto_merge=False", approver_calls[0])
+
+    async def test_approver_rejection_sets_awaiting_human_merge(self) -> None:
+        backend = FakeBackend(approver_approved=False)
+        result = await self._run_workflow(
+            backend, "wf-approver-reject", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "awaiting_human_merge")
+
+    async def test_auto_merge_true_but_approver_rejects(self) -> None:
+        backend = FakeBackend(approver_approved=False)
+        result = await self._run_workflow(
+            backend,
+            "wf-approver-auto-reject",
+            auto_merge=True,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "awaiting_human_merge")
+        approver_calls = [c for c in backend.calls if c.startswith("approver:")]
+        self.assertIn("approver:auto_merge=True", approver_calls[0])
 
     async def test_blocked_run_updates_existing_pr_without_creating_one(self) -> None:
         backend = FakeBackend(check_plan=["red"])

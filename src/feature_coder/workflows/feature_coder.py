@@ -16,6 +16,7 @@ from typing_extensions import TypedDict
 
 from .. import decisions, parsing
 from ..activities import (
+    approve_and_merge_activity,
     check_github_token_activity,
     commit_sha,
     ensure_branch_activity,
@@ -41,6 +42,7 @@ from ..models import (
     AgentRunResult,
     CheckStatus,
     DangerRating,
+    Finding,
     JudgeResult,
     ReviewAxisResult,
     Spec,
@@ -76,6 +78,7 @@ class FeatureCoderWorkflow:
         self._ci_timeout_seconds = decisions.CI_TIMEOUT_SECONDS
         self._max_diff_lines = decisions.DEFAULT_MAX_DIFF_LINES
         self._max_diff_files = decisions.DEFAULT_MAX_DIFF_FILES
+        self._auto_merge = False
         self._consecutive_infra = 0
         self._ticket_deadline: datetime | None = None
         self._infra_notes: list[str] = []
@@ -106,6 +109,7 @@ class FeatureCoderWorkflow:
         ci_timeout_seconds: int = decisions.CI_TIMEOUT_SECONDS,
         max_diff_lines: int = decisions.DEFAULT_MAX_DIFF_LINES,
         max_diff_files: int = decisions.DEFAULT_MAX_DIFF_FILES,
+        auto_merge: bool = False,
     ) -> SpecRunResult:
         decisions.validate_max_tickets(max_tickets)
         decisions.validate_ci_timeout_seconds(ci_timeout_seconds)
@@ -115,6 +119,7 @@ class FeatureCoderWorkflow:
         self._ci_timeout_seconds = ci_timeout_seconds
         self._max_diff_lines = max_diff_lines
         self._max_diff_files = max_diff_files
+        self._auto_merge = auto_merge
         await self._call(check_github_token_activity)
         spec = await self._call(load_spec, spec_id)
         spec_branch = f"spec/{spec_id}"
@@ -248,6 +253,30 @@ class FeatureCoderWorkflow:
             rating = decisions.danger_rating(standards, spec_review, verify)
             comment = _format_review_comment(standards, spec_review, rating)
             await self._call(post_pr_comment_activity, result.pr_url, comment)
+
+            approver = await self._call(
+                approve_and_merge_activity,
+                spec,
+                tickets_md,
+                spec_branch,
+                result.pr_url,
+                standards.summary,
+                _format_findings(standards.findings),
+                spec_review.summary,
+                _format_findings(spec_review.findings),
+                rating.level,
+                rating.reasons,
+                verify.ci_state,
+                self._auto_merge,
+                spent,
+            )
+            spent += approver.cost_eur
+            result.total_cost_eur = spent
+
+            if approver.merged:
+                result.status = "completed"
+            elif not approver.approved:
+                result.status = "awaiting_human_merge"
 
         self._status = result.status
         self._ticket_deadline = None
@@ -630,3 +659,10 @@ def _format_review_comment(
         lines.append("No findings.")
 
     return "\n".join(lines)
+
+
+def _format_findings(findings: tuple[Finding, ...]) -> str:
+    """Format findings as a compact string for the approver prompt."""
+    if not findings:
+        return "No findings."
+    return "\n".join(f"- {f.severity}: {f.file}:{f.line} — {f.message}" for f in findings)
