@@ -18,26 +18,34 @@ class FilesystemProbeResult:
 
 
 @workflows.activity(
-    start_to_close_timeout=timedelta(minutes=10),
+    start_to_close_timeout=timedelta(minutes=25),
     retry_policy_max_attempts=1,
 )
 async def probe_filesystem(probe_id: str) -> list[FilesystemProbeResult]:
     from mistralai import agents
 
-    from ..agent import CODER_MODEL, DEFAULT_BACKEND_SANDBOX_IMAGE
+    from ..agent import (
+        CODER_MODEL,
+        DEFAULT_BACKEND_SANDBOX_IMAGE,
+        DEFAULT_FRONTEND_SANDBOX_IMAGE,
+        SANDBOX_PYTHON_SETUP,
+        SANDBOX_SETUP_TIMEOUT_SECONDS,
+    )
     from ..filesystem_probe import FilesystemProbeHook
     from ..gitio import _agent_model_key
 
     projects = (
-        ("rust", "rust:1-bookworm", DEFAULT_BACKEND_SANDBOX_IMAGE),
-        ("default", "default", None),
+        ("backend", "rust:1-bookworm", DEFAULT_BACKEND_SANDBOX_IMAGE),
+        ("frontend", "node:22-bookworm", DEFAULT_FRONTEND_SANDBOX_IMAGE),
     )
     results: list[FilesystemProbeResult] = []
     for key, image_label, image in projects:
         probe_key = f"{probe_id}-{key}"
         sandbox = agents.MistralSandbox(
             image=image,
-            network=agents.Network.none(),
+            network=agents.Network.all(),
+            setup_script=SANDBOX_PYTHON_SETUP,
+            setup_script_timeout_seconds=SANDBOX_SETUP_TIMEOUT_SECONDS,
             header_bindings=(),
             hooks=(FilesystemProbeHook(probe_key),),
             ttl_seconds=600,

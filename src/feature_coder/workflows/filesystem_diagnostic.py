@@ -9,7 +9,7 @@ from ..activities.filesystem_diagnostic import FilesystemProbeResult, probe_file
 
 @workflows.workflow.define(
     name="filesystem_diagnostic",
-    execution_timeout=timedelta(minutes=15),
+    execution_timeout=timedelta(minutes=30),
 )
 class FilesystemDiagnosticWorkflow:
     @workflows.workflow.entrypoint

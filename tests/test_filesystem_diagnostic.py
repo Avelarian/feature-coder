@@ -18,7 +18,12 @@ from feature_coder.activities.filesystem_diagnostic import (
     FilesystemProbeResult,
     probe_filesystem,
 )
-from feature_coder.agent import DEFAULT_BACKEND_SANDBOX_IMAGE
+from feature_coder.agent import (
+    DEFAULT_BACKEND_SANDBOX_IMAGE,
+    DEFAULT_FRONTEND_SANDBOX_IMAGE,
+    SANDBOX_PYTHON_SETUP,
+    SANDBOX_SETUP_TIMEOUT_SECONDS,
+)
 from feature_coder.filesystem_probe import (
     FilesystemProbeHook,
     OperationResult,
@@ -176,39 +181,45 @@ class TestFilesystemProbe(unittest.IsolatedAsyncioTestCase):
 
 
 class TestFilesystemDiagnosticActivity(unittest.IsolatedAsyncioTestCase):
-    async def test_activity_probes_rust_then_default_without_model_run(self) -> None:
-        rust, rust_session = make_agent("rust-session")
-        default, default_session = make_agent("default-session")
+    async def test_activity_probes_backend_then_frontend_without_model_run(self) -> None:
+        backend, backend_session = make_agent("backend-session")
+        frontend, frontend_session = make_agent("frontend-session")
         sandboxes = [MagicMock(), MagicMock()]
 
         with (
             patch("mistralai.agents.MistralSandbox", side_effect=sandboxes) as sandbox_class,
-            patch("mistralai.agents.Agent", side_effect=[rust, default]) as agent_class,
+            patch("mistralai.agents.Agent", side_effect=[backend, frontend]) as agent_class,
             patch("feature_coder.gitio._agent_model_key"),
         ):
             results = await probe_filesystem("probe-1")
 
         self.assertEqual(
             [result.image for result in results],
-            ["rust:1-bookworm", "default"],
+            ["rust:1-bookworm", "node:22-bookworm"],
         )
         self.assertTrue(all(result.ok for result in results))
         self.assertEqual(
             [result.session_id for result in results],
-            ["rust-session", "default-session"],
+            ["backend-session", "frontend-session"],
         )
-        rust_session.cancel.assert_awaited_once_with()
-        default_session.cancel.assert_awaited_once_with()
-        rust.run.assert_not_called()
-        default.run.assert_not_called()
+        backend_session.cancel.assert_awaited_once_with()
+        frontend_session.cancel.assert_awaited_once_with()
+        backend.run.assert_not_called()
+        frontend.run.assert_not_called()
 
-        expected_images = [DEFAULT_BACKEND_SANDBOX_IMAGE, None]
-        for index, label in enumerate(("rust", "default")):
+        expected_images = [DEFAULT_BACKEND_SANDBOX_IMAGE, DEFAULT_FRONTEND_SANDBOX_IMAGE]
+        for index, label in enumerate(("backend", "frontend")):
             kwargs = sandbox_class.call_args_list[index].kwargs
             self.assertEqual(kwargs["image"], expected_images[index])
-            self.assertEqual(kwargs["network"], agents.Network.none())
+            self.assertEqual(kwargs["network"], agents.Network.all())
+            self.assertEqual(kwargs["setup_script"], SANDBOX_PYTHON_SETUP)
+            self.assertEqual(
+                kwargs["setup_script_timeout_seconds"],
+                SANDBOX_SETUP_TIMEOUT_SECONDS,
+            )
             self.assertEqual(kwargs["header_bindings"], ())
             self.assertEqual(kwargs["ttl_seconds"], 600)
+            self.assertNotIn("fambank", kwargs["setup_script"])
             self.assertIsInstance(kwargs["hooks"][0], FilesystemProbeHook)
             self.assertEqual(
                 kwargs["hooks"][0].probe_id,
@@ -217,21 +228,21 @@ class TestFilesystemDiagnosticActivity(unittest.IsolatedAsyncioTestCase):
             self.assertIs(agent_class.call_args_list[index].kwargs["environment"], sandboxes[index])
 
         self.assertEqual(
-            rust.start_session.await_args.kwargs["idempotency_key"],
-            "filesystem-diagnostic-probe-1-rust",
+            backend.start_session.await_args.kwargs["idempotency_key"],
+            "filesystem-diagnostic-probe-1-backend",
         )
         self.assertEqual(
-            default.start_session.await_args.kwargs["idempotency_key"],
-            "filesystem-diagnostic-probe-1-default",
+            frontend.start_session.await_args.kwargs["idempotency_key"],
+            "filesystem-diagnostic-probe-1-frontend",
         )
 
-    async def test_activity_reports_rust_error_and_still_probes_default(self) -> None:
-        rust, rust_session = make_agent("unused", RuntimeError("invalid syntax"))
-        default, default_session = make_agent("default-session")
+    async def test_activity_reports_backend_error_and_still_probes_frontend(self) -> None:
+        backend, backend_session = make_agent("unused", RuntimeError("invalid syntax"))
+        frontend, frontend_session = make_agent("frontend-session")
 
         with (
             patch("mistralai.agents.MistralSandbox"),
-            patch("mistralai.agents.Agent", side_effect=[rust, default]),
+            patch("mistralai.agents.Agent", side_effect=[backend, frontend]),
             patch("feature_coder.gitio._agent_model_key"),
         ):
             results = await probe_filesystem("probe-2")
@@ -240,13 +251,17 @@ class TestFilesystemDiagnosticActivity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].error_type, "RuntimeError")
         self.assertEqual(results[0].error_message, "invalid syntax")
         self.assertTrue(results[1].ok)
-        rust_session.cancel.assert_not_awaited()
-        default_session.cancel.assert_awaited_once_with()
+        backend_session.cancel.assert_not_awaited()
+        frontend_session.cancel.assert_awaited_once_with()
 
     async def test_workflow_delegates_to_activity(self) -> None:
         expected = [
             FilesystemProbeResult(image="rust:1-bookworm", ok=False),
-            FilesystemProbeResult(image="default", ok=True, session_id="default-session"),
+            FilesystemProbeResult(
+                image="node:22-bookworm",
+                ok=True,
+                session_id="frontend-session",
+            ),
         ]
 
         @temporalio.activity.defn(name="probe_filesystem")
