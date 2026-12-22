@@ -24,8 +24,11 @@ from ..activities import (
     load_spec,
     open_pr_activity,
     poll_checks,
+    post_pr_comment_activity,
     protected_check,
+    read_text_activity,
     read_tickets,
+    review_axis,
     run_ticket,
     ticket_integrated,
     verify_static,
@@ -37,12 +40,15 @@ from ..errors import heartbeat_attempt_cost, is_infra_error, root_error
 from ..models import (
     AgentRunResult,
     CheckStatus,
+    DangerRating,
     JudgeResult,
+    ReviewAxisResult,
     Spec,
     SpecPrUpdate,
     SpecRunResult,
     Ticket,
     TicketResult,
+    VerifyResult,
 )
 
 T = TypeVar("T")
@@ -148,6 +154,7 @@ class FeatureCoderWorkflow:
 
         result.total_cost_eur = spent
 
+        verify = VerifyResult(static_ok=True, static_log="", ci_state="", ci_log="")
         if result.status == "completed":
             verify = await self._call(
                 verify_static,
@@ -171,6 +178,12 @@ class FeatureCoderWorkflow:
 
             spec_sha = await self._call(commit_sha, spec_branch)
             ci = await self._poll_ci(spec_sha, ("backend", "frontend"))
+            verify = VerifyResult(
+                static_ok=True,
+                static_log="",
+                ci_state=ci.state,
+                ci_log=ci.log,
+            )
             if ci.state != "green":
                 await self._call(
                     write_spec_file,
@@ -197,6 +210,45 @@ class FeatureCoderWorkflow:
         )
         title = f"[{spec_id}] {spec.title}"
         result.pr_url = await self._call(open_pr_activity, spec_branch, BASE_BRANCH, title, update)
+
+        if result.pr_url and result.status in ("completed", "paused_max_tickets"):
+            agents_md = ""
+            try:
+                agents_md = await self._call(read_text_activity, "AGENTS.md", spec_branch)
+            except Exception:
+                pass
+
+            verify_log = (
+                f"static: {'OK' if verify.static_ok else verify.static_log}\nci: {verify.ci_state}"
+            )
+            standards = await self._call(
+                review_axis,
+                "standards",
+                spec,
+                tickets_md,
+                agents_md,
+                spec_branch,
+                verify_log,
+                spent,
+            )
+            spent += standards.cost_eur
+            spec_review = await self._call(
+                review_axis,
+                "spec",
+                spec,
+                tickets_md,
+                agents_md,
+                spec_branch,
+                verify_log,
+                spent,
+            )
+            spent += spec_review.cost_eur
+            result.total_cost_eur = spent
+
+            rating = decisions.danger_rating(standards, spec_review, verify)
+            comment = _format_review_comment(standards, spec_review, rating)
+            await self._call(post_pr_comment_activity, result.pr_url, comment)
+
         self._status = result.status
         self._ticket_deadline = None
         return result
@@ -549,3 +601,32 @@ class FeatureCoderWorkflow:
     def _report(self, *parts: str) -> str:
         notes = "\n".join(self._infra_notes)
         return "\n".join(part for part in (*parts, notes) if part)
+
+
+def _format_review_comment(
+    standards: ReviewAxisResult,
+    spec_review: ReviewAxisResult,
+    rating: DangerRating,
+) -> str:
+    """Format review results as a PR comment."""
+    lines = [
+        "## AI Review",
+        "",
+        f"**Danger rating: {rating.level}** — {rating.reasons}",
+        "",
+        "### Standards axis",
+        f"{standards.summary}",
+        "",
+    ]
+    for f in standards.findings:
+        lines.append(f"- **{f.severity}** `{f.file}:{f.line}` — {f.message}")
+    if not standards.findings:
+        lines.append("No findings.")
+
+    lines.extend(["", "### Spec axis", f"{spec_review.summary}", ""])
+    for f in spec_review.findings:
+        lines.append(f"- **{f.severity}** `{f.file}:{f.line}` — {f.message}")
+    if not spec_review.findings:
+        lines.append("No findings.")
+
+    return "\n".join(lines)

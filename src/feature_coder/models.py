@@ -137,3 +137,17 @@ class VerifyResult:
     static_log: str
     ci_state: str
     ci_log: str
+
+
+@dataclass(frozen=True)
+class ReviewAxisResult:
+    axis: str  # "standards" | "spec"
+    findings: tuple[Finding, ...]
+    summary: str
+    cost_eur: float = 0.0
+
+
+@dataclass(frozen=True)
+class DangerRating:
+    level: str  # "low" | "medium" | "high"
+    reasons: str

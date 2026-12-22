@@ -17,6 +17,13 @@ async def check_github_token_activity() -> None:
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def read_text_activity(path: str, branch: str) -> str:
+    from .. import gitio
+
+    return await gitio.read_text(path, branch)
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def ensure_branch_activity(base: str, branch: str) -> PreparedBranch:
     from .. import gitio
 

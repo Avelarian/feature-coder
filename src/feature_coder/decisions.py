@@ -6,7 +6,15 @@ from collections.abc import Sequence
 
 from .constants import MAX_ATTEMPTS as MAX_ATTEMPTS
 from .constants import PROTECTED_PATHS
-from .models import CheckRun, CheckStatus, DiffFileInfo, Ticket
+from .models import (
+    CheckRun,
+    CheckStatus,
+    DangerRating,
+    DiffFileInfo,
+    ReviewAxisResult,
+    Ticket,
+    VerifyResult,
+)
 
 DEFAULT_CAP_EUR = 2.0
 CI_POLL_SECONDS = 60
@@ -209,3 +217,41 @@ def ready_ticket(tickets: list[Ticket], done: set[str]) -> Ticket | None:
 
 def remaining(tickets: list[Ticket], done: set[str]) -> list[Ticket]:
     return [t for t in tickets if t.id not in done]
+
+
+def danger_rating(
+    standards: ReviewAxisResult,
+    spec: ReviewAxisResult,
+    verify: VerifyResult,
+) -> DangerRating:
+    """Compute merge-danger rating from review axes and verify results.
+
+    low:    no errors on either axis, verify green
+    medium: warnings present, or verify had non-blocking issues
+    high:   any error-severity finding, or verify failed
+    """
+    all_findings = list(standards.findings) + list(spec.findings)
+    errors = [f for f in all_findings if f.severity == "error"]
+    warnings = [f for f in all_findings if f.severity == "warning"]
+
+    if errors:
+        reasons = "; ".join(f"{f.file}:{f.line} {f.message}" for f in errors[:3])
+        if len(errors) > 3:
+            reasons += f"; and {len(errors) - 3} more"
+        return DangerRating(level="high", reasons=reasons)
+
+    if not verify.static_ok or verify.ci_state not in ("", "green"):
+        reasons = "verify failed"
+        if verify.static_log:
+            reasons += f": {verify.static_log[:200]}"
+        elif verify.ci_log:
+            reasons += f": {verify.ci_log[:200]}"
+        return DangerRating(level="high", reasons=reasons)
+
+    if warnings:
+        reasons = "; ".join(f"{f.file}:{f.line} {f.message}" for f in warnings[:3])
+        if len(warnings) > 3:
+            reasons += f"; and {len(warnings) - 3} more"
+        return DangerRating(level="medium", reasons=reasons)
+
+    return DangerRating(level="low", reasons="no errors or warnings; verify green")

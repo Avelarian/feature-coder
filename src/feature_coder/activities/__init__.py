@@ -7,11 +7,12 @@ from .git import (
     ensure_branch_activity,
     fast_forward_activity,
     open_pr_activity,
+    read_text_activity,
     ticket_integrated,
     write_file_activity,
     write_file_changes_activity,
 )
-from .review import judge_ticket
+from .review import judge_ticket, post_pr_comment_activity, review_axis
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
 from .verify import verify_static
 
@@ -25,8 +26,11 @@ __all__ = [
     "load_spec",
     "open_pr_activity",
     "poll_checks",
+    "post_pr_comment_activity",
     "protected_check",
+    "read_text_activity",
     "read_tickets",
+    "review_axis",
     "run_ticket",
     "ticket_integrated",
     "verify_static",
