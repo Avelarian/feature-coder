@@ -354,6 +354,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         cap_eur: float = 2.0,
         max_tickets: int | None = None,
         infra_backoff_base_seconds: int | None = None,
+        ci_timeout_seconds: int | None = None,
         signal_after_start: Any = None,
     ) -> SpecRunResult:
         env = await WorkflowEnvironment.start_time_skipping()
@@ -377,6 +378,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                             input_data["max_tickets"] = max_tickets
                         if infra_backoff_base_seconds is not None:
                             input_data["infra_backoff_base_seconds"] = infra_backoff_base_seconds
+                        if ci_timeout_seconds is not None:
+                            input_data["ci_timeout_seconds"] = ci_timeout_seconds
                         handle: Any = await client.start_workflow(
                             wf_cls,
                             input_data,
@@ -843,6 +846,42 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.tickets[0].attempts, 1)
+        self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 1)
+
+    async def test_ci_pending_beyond_retry_limit_never_pauses(self) -> None:
+        backend = FakeBackend(check_plan=["pending"] * 7 + ["green"])
+
+        async def signals(handle: Any) -> None:
+            await handle.signal("tickets_approved")
+            await asyncio.sleep(0.2)
+            await handle.signal("resume")
+
+        result = await self._run_workflow(
+            backend,
+            "wf-ci-pending-timer",
+            infra_backoff_base_seconds=0,
+            signal_after_start=signals,
+        )
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(backend.calls.count("poll_checks:pending"), 7)
+        self.assertNotIn("infra retry", result.tickets[0].report)
+        self.assertEqual(result.tickets[0].attempts, 1)
+
+    async def test_configured_ci_timeout_is_infra_and_preserves_attempt(self) -> None:
+        backend = FakeBackend(check_plan=["pending", "green"])
+
+        result = await self._run_workflow(
+            backend,
+            "wf-ci-timeout-config",
+            infra_backoff_base_seconds=0,
+            ci_timeout_seconds=1,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.tickets[0].attempts, 1)
+        self.assertIn("CI timeout", result.tickets[0].report)
         self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 1)
 
     async def test_ci_missing_recovers_without_using_attempt(self) -> None:

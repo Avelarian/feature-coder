@@ -33,7 +33,6 @@ from ..constants import BASE_BRANCH
 from ..errors import heartbeat_attempt_cost, is_infra_error, root_error
 from ..models import (
     AgentRunResult,
-    CheckRun,
     CheckStatus,
     Spec,
     SpecRunResult,
@@ -63,6 +62,7 @@ class FeatureCoderWorkflow:
         self._resume_requested = False
         self._status = "running"
         self._infra_backoff_base_seconds = decisions.INFRA_BACKOFF_BASE_SECONDS
+        self._ci_timeout_seconds = decisions.CI_TIMEOUT_SECONDS
         self._consecutive_infra = 0
         self._ticket_deadline: datetime | None = None
         self._infra_notes: list[str] = []
@@ -90,11 +90,14 @@ class FeatureCoderWorkflow:
         cap_eur: float = decisions.DEFAULT_CAP_EUR,
         infra_backoff_base_seconds: int = decisions.INFRA_BACKOFF_BASE_SECONDS,
         max_tickets: int | None = None,
+        ci_timeout_seconds: int = decisions.CI_TIMEOUT_SECONDS,
     ) -> SpecRunResult:
         decisions.validate_max_tickets(max_tickets)
+        decisions.validate_ci_timeout_seconds(ci_timeout_seconds)
         result = SpecRunResult(spec_id=spec_id, status="completed")
         self._status = "running"
         self._infra_backoff_base_seconds = infra_backoff_base_seconds
+        self._ci_timeout_seconds = ci_timeout_seconds
         await self._call(check_github_token_activity)
         spec = await self._call(load_spec, spec_id)
         spec_branch = f"spec/{spec_id}"
@@ -179,6 +182,7 @@ class FeatureCoderWorkflow:
                 ensure_branch_activity,
                 spec_branch,
                 requested_branch,
+                before_attempt=self._check_ticket_deadline,
             )
             branch = prepared.name
             attempt = prepared.attempt
@@ -246,6 +250,7 @@ class FeatureCoderWorkflow:
                     retry_args=run_ticket_args,
                     agent_infra_result=agent_infra_reason,
                     on_infra_error=recover_agent_cost,
+                    before_attempt=self._check_ticket_deadline,
                 )
             except _CostCapReached:
                 self._ticket_deadline = None
@@ -352,45 +357,46 @@ class FeatureCoderWorkflow:
         raise RuntimeError("unreachable")
 
     async def _poll_ci(self, sha: str, required: tuple[str, ...]) -> CheckStatus:
-        def infra_reason(runs: list[CheckRun]) -> str | None:
+        deadline = workflows.workflow.now() + timedelta(seconds=self._ci_timeout_seconds)
+        while True:
+            if workflows.workflow.now() >= deadline:
+                await self._record_infra("poll_checks TimeoutError: CI timeout")
+                deadline = workflows.workflow.now() + timedelta(seconds=self._ci_timeout_seconds)
+                continue
+            runs = await self._call(
+                poll_checks,
+                sha,
+                reset_infra_on_success=False,
+            )
             check = decisions.evaluate_checks(runs, required)
-            if check.state in ("pending", "missing"):
-                return f"infra: CI {check.state}: {check.log}"
-            return None
+            if check.state in ("green", "red"):
+                self._consecutive_infra = 0
+                return check
+            await workflows.workflow.sleep(decisions.CI_POLL_SECONDS)
 
-        runs = await self._call(
-            poll_checks,
-            sha,
-            timeout=timedelta(minutes=decisions.CI_TIMEOUT_MINUTES),
-            infra_result=infra_reason,
-        )
-        return decisions.evaluate_checks(runs, required)
+    async def _check_ticket_deadline(self, activity_name: str) -> None:
+        if self._ticket_deadline is not None and workflows.workflow.now() >= self._ticket_deadline:
+            await self._record_infra(
+                f"{activity_name} TimeoutError: per-ticket timeout",
+                force_pause=True,
+            )
 
     async def _call(  # noqa: UP047
         self,
         activity: Callable[..., Awaitable[T]],
         *args: Any,
-        timeout: timedelta | None = None,
         infra_result: Callable[[T], str | None] | None = None,
         retry_args: Callable[[int], tuple[Any, ...]] | None = None,
         agent_infra_result: Callable[[T], str | None] | None = None,
         on_infra_error: Callable[[BaseException], None] | None = None,
+        before_attempt: Callable[[str], Awaitable[None]] | None = None,
+        reset_infra_on_success: bool = True,
     ) -> T:
         activity_name = getattr(activity, "__name__", type(activity).__name__)
-        deadline = workflows.workflow.now() + timeout if timeout is not None else None
         generation = 0
         while True:
-            now = workflows.workflow.now()
-            if self._ticket_deadline is not None and now >= self._ticket_deadline:
-                await self._record_infra(
-                    f"{activity_name} TimeoutError: per-ticket timeout",
-                    force_pause=True,
-                )
-                now = workflows.workflow.now()
-            if deadline is not None and now >= deadline:
-                await self._record_infra(f"{activity_name} TimeoutError: CI timeout")
-                assert timeout is not None
-                deadline = workflows.workflow.now() + timeout
+            if before_attempt is not None:
+                await before_attempt(activity_name)
             try:
                 result = await activity(*args)
             except Exception as error:
@@ -412,7 +418,8 @@ class FeatureCoderWorkflow:
                 continue
             reason = infra_result(result) if infra_result is not None else None
             if reason is None:
-                self._consecutive_infra = 0
+                if reset_infra_on_success:
+                    self._consecutive_infra = 0
                 return result
             if retry_args is not None:
                 args = retry_args(generation)
