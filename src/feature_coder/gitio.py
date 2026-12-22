@@ -31,6 +31,7 @@ from .errors import (
 from .file_changes import validate_file_changes
 from .models import (
     AgentRunResult,
+    ApproverResult,
     CheckRun,
     DiffFileInfo,
     DiffStats,
@@ -596,6 +597,11 @@ class ReviewOutput(BaseModel):
     summary: str
 
 
+class ApproverOutput(BaseModel):
+    approved: bool
+    comments: str
+
+
 async def get_diff(base: str, head: str) -> str:
     """Unified diff text between two branches via the GitHub compare API."""
     response = await _rest(
@@ -970,3 +976,115 @@ async def post_pr_comment(pr_url: str, body: str) -> None:
         f"/repos/{TARGET_REPO}/issues/{number}/comments",
         json={"body": body},
     )
+
+
+def _pr_number(pr_url: str) -> int:
+    parts = pr_url.rstrip("/").split("/")
+    try:
+        return int(parts[-1])
+    except (ValueError, IndexError) as error:
+        raise GitHubHardError(
+            f"invalid PR URL: {pr_url}",
+            status_code=0,
+            body_excerpt="",
+        ) from error
+
+
+async def approve_pr(pr_url: str, body: str) -> None:
+    """Approve a GitHub PR via the reviews API."""
+    number = _pr_number(pr_url)
+    await _rest(
+        "POST",
+        f"/repos/{TARGET_REPO}/pulls/{number}/reviews",
+        json={"event": "APPROVE", "body": body},
+    )
+
+
+async def merge_pr(pr_url: str) -> None:
+    """Merge a GitHub PR with a merge commit."""
+    number = _pr_number(pr_url)
+    await _rest(
+        "PUT",
+        f"/repos/{TARGET_REPO}/pulls/{number}/merge",
+        json={"merge_method": "merge"},
+    )
+
+
+async def run_approver(
+    *,
+    spec: Spec,
+    tickets_md: str,
+    spec_branch: str,
+    standards_summary: str,
+    standards_findings: str,
+    spec_summary: str,
+    spec_findings: str,
+    danger_level: str,
+    danger_reasons: str,
+    ci_state: str,
+    auto_merge: bool,
+    usage_reporter: UsageReporter | None = None,
+) -> ApproverResult:
+    """Run the AI approver. Single LLM call, no sandbox."""
+    from mistralai import agents
+
+    from .agent_hooks import SessionTracker
+    from .review import APPROVER_MODEL, build_approver_agent, build_approver_prompt
+
+    reporter = usage_reporter or UsageReporter(APPROVER_MODEL)
+    tracker = SessionTracker()
+    agent = build_approver_agent(
+        usage_reporter=reporter.report,
+        session_tracker=tracker,
+    )
+    diff = await get_diff(BASE_BRANCH, spec_branch)
+    prompt = build_approver_prompt(
+        spec_body=spec.body,
+        tickets_md=tickets_md,
+        diff=diff,
+        standards_summary=standards_summary,
+        standards_findings=standards_findings,
+        spec_summary=spec_summary,
+        spec_findings=spec_findings,
+        danger_level=danger_level,
+        danger_reasons=danger_reasons,
+        ci_state=ci_state,
+        auto_merge=auto_merge,
+    )
+
+    idempotency_key = f"feature-coder-approver/{spec.spec_id}/{spec_branch}"
+    result: Any = None
+    with _agent_model_key():
+        try:
+            result = await agent.run(
+                prompt,
+                output_type=ApproverOutput,
+                on_event=tracker.on_event,
+                idempotency_key=idempotency_key,
+            )
+            if isinstance(result, (agents.Busy, agents.Running)):
+                raise InfraError("infra: approver turn is still running")
+            reporter.validate()
+            cost_eur = reporter.snapshot().cost_eur
+            if isinstance(result, agents.Failed):
+                error = result.error
+                message = f"approver turn failed: {error.message}"
+                if error.retryable or error.code in _AGENT_INFRA_ERROR_CODES:
+                    return ApproverResult(
+                        approved=False,
+                        merged=False,
+                        comments=message,
+                        cost_eur=cost_eur,
+                    )
+                raise RuntimeError(message)
+            output = getattr(result, "output", None)
+            if not isinstance(output, ApproverOutput):
+                raise RuntimeError(f"approver did not return structured output: {result!r}")
+            return ApproverResult(
+                approved=output.approved,
+                merged=False,
+                comments=output.comments,
+                cost_eur=cost_eur,
+            )
+        finally:
+            await asyncio.shield(_cancel_agent_session(agent, tracker, result))

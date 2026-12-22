@@ -22,6 +22,28 @@ from .costing import UsageSnapshot, price_for_model
 
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", os.environ.get("CODER_MODEL", "mistral-large-4-0"))
 REVIEW_MODEL = os.environ.get("REVIEW_MODEL", os.environ.get("CODER_MODEL", "mistral-large-4-0"))
+APPROVER_MODEL = os.environ.get(
+    "APPROVER_MODEL", os.environ.get("CODER_MODEL", "mistral-large-4-0")
+)
+
+APPROVER_INSTRUCTIONS = """You are the merge approver of the feature-coder chain.
+You make the final decision on whether a spec PR should be merged.
+
+You are INDEPENDENT from the reviewer. You receive the reviewer's findings
+but make your own judgment. Do not rubber-stamp the reviewer's conclusion.
+
+You look at the full picture:
+- The diff itself (does it look correct and complete?)
+- The spec and tickets (does it solve the right problem?)
+- The reviewer's findings (are they valid? did the reviewer miss anything?)
+- CI results (are all checks green?)
+- The danger rating (is it justified?)
+
+You approve only when you are confident the code is correct, complete, and
+safe to merge. When in doubt, do not approve — a human will decide.
+
+Return your decision as structured output.
+"""
 
 JUDGE_INSTRUCTIONS = """You are the coherence judge of the feature-coder chain.
 You review a ticket's code changes and decide whether they are coherent with
@@ -146,6 +168,20 @@ def build_spec_reviewer(
     )
 
 
+def build_approver_agent(
+    *,
+    usage_reporter: Callable[[UsageSnapshot], None] | None = None,
+    session_tracker: SessionTracker | None = None,
+) -> agents.Agent:
+    return _build_review_agent(
+        name="feature-coder-approver",
+        instructions=APPROVER_INSTRUCTIONS,
+        model=APPROVER_MODEL,
+        usage_reporter=usage_reporter,
+        session_tracker=session_tracker,
+    )
+
+
 def build_judge_prompt(
     *,
     spec_body: str,
@@ -197,4 +233,46 @@ Verify results:
 
 Diff (spec branch vs main):
 {diff}
+"""
+
+
+def build_approver_prompt(
+    *,
+    spec_body: str,
+    tickets_md: str,
+    diff: str,
+    standards_summary: str,
+    standards_findings: str,
+    spec_summary: str,
+    spec_findings: str,
+    danger_level: str,
+    danger_reasons: str,
+    ci_state: str,
+    auto_merge: bool,
+) -> str:
+    merge_section = (
+        "\nYou are authorized to approve and merge this PR if you judge it safe."
+        if auto_merge
+        else "\nYou are NOT authorized to merge. Only approve or recommend."
+    )
+    return f"""Spec:
+{spec_body}
+
+Tickets:
+{tickets_md}
+
+Diff (spec branch vs main):
+{diff}
+
+Reviewer — Standards axis:
+{standards_summary}
+{standards_findings}
+
+Reviewer — Spec axis:
+{spec_summary}
+{spec_findings}
+
+Danger rating: {danger_level} — {danger_reasons}
+CI state: {ci_state}
+{merge_section}
 """

@@ -12,11 +12,17 @@ from .git import (
     write_file_activity,
     write_file_changes_activity,
 )
-from .review import judge_ticket, post_pr_comment_activity, review_axis
+from .review import (
+    approve_and_merge_activity,
+    judge_ticket,
+    post_pr_comment_activity,
+    review_axis,
+)
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
 from .verify import verify_static
 
 __all__ = [
+    "approve_and_merge_activity",
     "check_github_token_activity",
     "commit_sha",
     "draft_tickets",

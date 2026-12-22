@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from ..models import JudgeResult, ReviewAxisResult, Spec, Ticket
+from ..models import ApproverResult, JudgeResult, ReviewAxisResult, Spec, Ticket
 from .heartbeat import heartbeat_activity
 
 
@@ -87,3 +87,68 @@ async def post_pr_comment_activity(pr_url: str, body: str) -> None:
     from .. import gitio
 
     await gitio.post_pr_comment(pr_url, body)
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=10))
+async def approve_and_merge_activity(
+    spec: Spec,
+    tickets_md: str,
+    spec_branch: str,
+    pr_url: str,
+    standards_summary: str,
+    standards_findings: str,
+    spec_summary: str,
+    spec_findings: str,
+    danger_level: str,
+    danger_reasons: str,
+    ci_state: str,
+    auto_merge: bool,
+    spent_before_eur: float = 0.0,
+) -> ApproverResult:
+    from .. import gitio
+    from ..costing import UsageReporter
+    from ..review import APPROVER_MODEL
+    from .heartbeat import emit_heartbeat
+
+    reporter: UsageReporter
+
+    def publish(snapshot: object) -> None:
+        del snapshot
+        emit_heartbeat(reporter.details())
+
+    reporter = UsageReporter(
+        APPROVER_MODEL,
+        spent_before_eur=spent_before_eur,
+        on_report=publish,
+    )
+    result = await gitio.run_approver(
+        spec=spec,
+        tickets_md=tickets_md,
+        spec_branch=spec_branch,
+        standards_summary=standards_summary,
+        standards_findings=standards_findings,
+        spec_summary=spec_summary,
+        spec_findings=spec_findings,
+        danger_level=danger_level,
+        danger_reasons=danger_reasons,
+        ci_state=ci_state,
+        auto_merge=auto_merge,
+        usage_reporter=reporter,
+    )
+
+    merged = False
+    if result.approved and auto_merge and danger_level == "low" and ci_state == "green":
+        await gitio.approve_pr(pr_url, result.comments)
+        await gitio.merge_pr(pr_url)
+        merged = True
+    elif result.approved:
+        await gitio.approve_pr(pr_url, result.comments)
+    elif result.comments:
+        await gitio.post_pr_comment(pr_url, f"**Approver:** {result.comments}")
+
+    return ApproverResult(
+        approved=result.approved,
+        merged=merged,
+        comments=result.comments,
+        cost_eur=result.cost_eur,
+    )

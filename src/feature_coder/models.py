@@ -151,3 +151,11 @@ class ReviewAxisResult:
 class DangerRating:
     level: str  # "low" | "medium" | "high"
     reasons: str
+
+
+@dataclass(frozen=True)
+class ApproverResult:
+    approved: bool
+    merged: bool
+    comments: str
+    cost_eur: float = 0.0
