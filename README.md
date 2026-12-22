@@ -60,6 +60,12 @@ image. The defaults are code constants:
   `rustup component add rustfmt clippy` in the sandbox setup script.
 - Frontend: `docker.io/library/node:22-bookworm`.
 
+Both setups first ensure Python 3.12 or newer for the SDK file-system helper.
+The Bookworm images ship Python 3.11, so older runtimes conditionally install
+pinned `uv 0.13.13` and Python `3.12.16` from GitHub using an explicit Python
+mirror and link `/usr/local/bin/python3` to the new runtime. Images that already provide
+Python 3.12+ skip the download. The setup timeout is 600 seconds.
+
 Override them with the plain environment variables
 `CODER_BACKEND_SANDBOX_IMAGE` and `CODER_FRONTEND_SANDBOX_IMAGE`. Unset or empty
 values use the defaults. No Secrets Manager entries or registry setup are

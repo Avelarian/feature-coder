@@ -7,6 +7,8 @@ from mistralai import agents
 from feature_coder.agent import (
     DEFAULT_BACKEND_SANDBOX_IMAGE,
     DEFAULT_FRONTEND_SANDBOX_IMAGE,
+    SANDBOX_PYTHON_SETUP,
+    SANDBOX_SETUP_TIMEOUT_SECONDS,
     build_coder_agent,
     project_for_ticket,
 )
@@ -45,6 +47,14 @@ class TestCoderAgent(unittest.TestCase):
             sandbox_class.call_args.kwargs["image"],
             "docker.io/library/rust:1-bookworm",
         )
+        self.assertEqual(
+            sandbox_class.call_args.kwargs["setup_script"],
+            SANDBOX_PYTHON_SETUP,
+        )
+        self.assertEqual(
+            sandbox_class.call_args.kwargs["setup_script_timeout_seconds"],
+            SANDBOX_SETUP_TIMEOUT_SECONDS,
+        )
 
     def test_frontend_uses_official_default_image(self) -> None:
         with (
@@ -65,6 +75,40 @@ class TestCoderAgent(unittest.TestCase):
             sandbox_class.call_args.kwargs["image"],
             "docker.io/library/node:22-bookworm",
         )
+        self.assertEqual(
+            sandbox_class.call_args.kwargs["setup_script"],
+            SANDBOX_PYTHON_SETUP,
+        )
+        self.assertEqual(
+            sandbox_class.call_args.kwargs["setup_script_timeout_seconds"],
+            SANDBOX_SETUP_TIMEOUT_SECONDS,
+        )
+
+    def test_python_bootstrap_is_conditional_and_pinned(self) -> None:
+        self.assertTrue(SANDBOX_PYTHON_SETUP.startswith("set -e\n"))
+        self.assertIn("sys.version_info >= (3, 12)", SANDBOX_PYTHON_SETUP)
+        self.assertIn(
+            "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-installer.sh",
+            SANDBOX_PYTHON_SETUP,
+        )
+        self.assertIn(
+            "INSTALLER_DOWNLOAD_URL=https://github.com/astral-sh/uv/releases/download/0.13.13",
+            SANDBOX_PYTHON_SETUP,
+        )
+        self.assertIn("uv python install 3.12.16 --no-config", SANDBOX_PYTHON_SETUP)
+        self.assertIn(
+            "UV_PYTHON_INSTALL_MIRROR=https://github.com/astral-sh/"
+            "python-build-standalone/releases/download",
+            SANDBOX_PYTHON_SETUP,
+        )
+        self.assertIn(
+            'ln -sf "$(uv python find 3.12.16)" /usr/local/bin/python3',
+            SANDBOX_PYTHON_SETUP,
+        )
+        self.assertEqual(SANDBOX_SETUP_TIMEOUT_SECONDS, 600)
+        self.assertNotIn("sudo", SANDBOX_PYTHON_SETUP)
+        self.assertNotIn("ghcr.io", SANDBOX_PYTHON_SETUP)
+        self.assertNotIn("releases.astral.sh", SANDBOX_PYTHON_SETUP)
 
     def test_frontend_image_env_overrides_default(self) -> None:
         with (
@@ -101,7 +145,11 @@ class TestCoderAgent(unittest.TestCase):
         self.assertEqual(sandbox_kwargs["image"], "docker.io/acme/backend:1")
         self.assertEqual(sandbox_kwargs["network"], agents.Network.all())
         self.assertEqual(sandbox_kwargs["header_bindings"], ())
-        self.assertEqual(sandbox_kwargs["setup_script"], setup)
+        self.assertEqual(sandbox_kwargs["setup_script"], SANDBOX_PYTHON_SETUP + setup)
+        self.assertEqual(
+            sandbox_kwargs["setup_script_timeout_seconds"],
+            SANDBOX_SETUP_TIMEOUT_SECONDS,
+        )
         self.assertNotIn("secret-token", sandbox_kwargs["setup_script"])
         instructions = agent_class.call_args.kwargs["instructions"]
         self.assertIn("Do not commit or push", instructions)

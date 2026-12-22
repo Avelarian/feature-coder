@@ -24,8 +24,15 @@ Plain environment variables `CODER_BACKEND_SANDBOX_IMAGE` and
 defaults. No Secrets Manager entries or registry setup are required.
 
 Backend setup runs `rustup component add rustfmt clippy` at sandbox start.
-Mixed backend/frontend tickets use the frontend image locally and CI judges
-backend. Tags are used instead of digests to keep the configuration simple.
+Both project setups also ensure Python 3.12 or newer because the installed SDK
+file-system helper uses Python 3.12 syntax. Bookworm provides Python 3.11, so
+the shared setup conditionally installs pinned `uv 0.13.13` and Python
+`3.12.16` from GitHub using an explicit Python mirror and links
+`/usr/local/bin/python3` to that runtime.
+Images already providing Python 3.12+ skip the download. The setup timeout is
+600 seconds. Mixed backend/frontend tickets use the frontend image locally and
+CI judges backend. Tags are used instead of digests to keep the configuration
+simple.
 
 The Dockerfiles under `sandbox/` are retained but not wired into the runtime.
 Pre-built custom images are a deferred optimisation to reduce startup work;
