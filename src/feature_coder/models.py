@@ -113,3 +113,27 @@ class JudgeResult:
     findings: tuple[Finding, ...]
     feedback: str
     cost_eur: float = 0.0
+
+
+@dataclass(frozen=True)
+class DiffFileInfo:
+    filename: str
+    status: str  # "added" | "modified" | "removed"
+    additions: int
+    deletions: int
+    patch: str
+
+
+@dataclass(frozen=True)
+class DiffStats:
+    files: tuple[DiffFileInfo, ...]
+    total_additions: int
+    total_deletions: int
+
+
+@dataclass(frozen=True)
+class VerifyResult:
+    static_ok: bool
+    static_log: str
+    ci_state: str
+    ci_log: str

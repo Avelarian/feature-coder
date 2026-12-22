@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from .constants import MAX_ATTEMPTS as MAX_ATTEMPTS
-from .models import CheckRun, CheckStatus, Ticket
+from .constants import PROTECTED_PATHS
+from .models import CheckRun, CheckStatus, DiffFileInfo, Ticket
 
 DEFAULT_CAP_EUR = 2.0
 CI_POLL_SECONDS = 60
@@ -16,6 +17,82 @@ INFRA_BACKOFF_CAP_SECONDS = 60
 TICKET_TIMEOUT_MINUTES = 60
 HEARTBEAT_INTERVAL_SECONDS: float = 30.0
 HEARTBEAT_TIMEOUT_SECONDS: float = 90.0
+DEFAULT_MAX_DIFF_LINES = 5000
+DEFAULT_MAX_DIFF_FILES = 50
+
+_TEST_FILE_PATTERNS = (
+    "_test.rs",
+    ".test.ts",
+    ".spec.ts",
+    ".test.tsx",
+    ".spec.tsx",
+    "_test.py",
+    "test_",
+)
+
+_SKIP_PATTERNS = (
+    "#[ignore]",
+    "#[skip]",
+    "pytest.mark.skip",
+    "pytest.mark.xfail",
+    "xit(",
+    "xdescribe(",
+    ".skip(",
+    "tskip(",
+    "fit(",
+    "fdescribe(",
+)
+
+
+def is_test_file(path: str) -> bool:
+    """Detect test files by common patterns across stacks."""
+    name = path.rsplit("/", 1)[-1]
+    if "/tests/" in path or path.startswith("tests/"):
+        return True
+    return any(name.endswith(p) or name.startswith(p) for p in _TEST_FILE_PATTERNS)
+
+
+def has_skip_annotation(line: str) -> bool:
+    """Detect skip/ignore/focus annotations in a source line."""
+    stripped = line.strip()
+    return any(pattern in stripped for pattern in _SKIP_PATTERNS)
+
+
+def evaluate_static_checks(
+    files: Sequence[DiffFileInfo],
+    *,
+    max_lines: int = DEFAULT_MAX_DIFF_LINES,
+    max_files: int = DEFAULT_MAX_DIFF_FILES,
+) -> tuple[bool, str]:
+    """Evaluate all static checks on a diff. Returns (ok, log)."""
+    issues: list[str] = []
+
+    filenames = [f.filename for f in files]
+    for protected in PROTECTED_PATHS:
+        for filename in filenames:
+            if filename == protected or filename.startswith(protected):
+                issues.append(f"protected path modified: {filename}")
+
+    total_lines = sum(f.additions + f.deletions for f in files)
+    if total_lines > max_lines:
+        issues.append(f"diff too large: {total_lines} lines > {max_lines} max")
+    if len(files) > max_files:
+        issues.append(f"too many files: {len(files)} > {max_files} max")
+
+    for f in files:
+        if f.status == "removed" and is_test_file(f.filename):
+            issues.append(f"test file deleted: {f.filename}")
+
+    for f in files:
+        if not f.patch:
+            continue
+        for line in f.patch.split("\n"):
+            if line.startswith("+") and not line.startswith("+++"):
+                added = line[1:]
+                if has_skip_annotation(added):
+                    issues.append(f"skip annotation added in {f.filename}: {added.strip()[:80]}")
+
+    return (len(issues) == 0, "\n".join(issues))
 
 
 def check_outcome(state: str) -> str:

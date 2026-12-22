@@ -31,6 +31,7 @@ from feature_coder.models import (
     SpecPrUpdate,
     SpecRunResult,
     Ticket,
+    VerifyResult,
 )
 from feature_coder.pr_body import render_pr_body
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
@@ -130,6 +131,7 @@ class FakeBackend:
         prepared_branch: PreparedBranch | None = None,
         diverged: IntegrationDiverged | None = None,
         judge_plan: list[bool] | None = None,
+        verify_static_ok: bool = True,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
@@ -144,6 +146,7 @@ class FakeBackend:
         self.integrated = integrated or set()
         self.tickets_md = tickets_md
         self.judge_plan = list(judge_plan or [])
+        self.verify_static_ok = verify_static_ok
         self.prs: dict[str, str] = {}
         self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
@@ -334,6 +337,21 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         )
 
     @act
+    async def verify_static(
+        spec_branch: str,
+        base_branch: str,
+        max_lines: int = 5000,
+        max_files: int = 50,
+    ) -> VerifyResult:
+        backend.calls.append(f"verify_static:{spec_branch}")
+        return VerifyResult(
+            static_ok=backend.verify_static_ok,
+            static_log="" if backend.verify_static_ok else "static check failed",
+            ci_state="",
+            ci_log="",
+        )
+
+    @act
     async def fast_forward_activity(
         target: str,
         source: str,
@@ -373,6 +391,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         poll_checks,
         protected_check,
         judge_ticket,
+        verify_static,
         fast_forward_activity,
         open_pr_activity,
         ticket_integrated,
@@ -503,7 +522,21 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                         log="frontend failed",
                         id=2,
                     ),
-                ]
+                ],
+                [
+                    CheckRun(name="backend", status="completed", conclusion="success", id=1),
+                    CheckRun(
+                        name="frontend",
+                        status="completed",
+                        conclusion="failure",
+                        log="frontend failed",
+                        id=2,
+                    ),
+                ],
+                [
+                    CheckRun(name="backend", status="completed", conclusion="success", id=3),
+                    CheckRun(name="frontend", status="completed", conclusion="success", id=4),
+                ],
             ]
         )
         result = await self._run_workflow(
@@ -803,6 +836,43 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "completed")
         judge_calls_t1 = [c for c in backend.calls if c.startswith("judge:T1:")]
         self.assertEqual(len(judge_calls_t1), 1)
+
+    async def test_verify_static_failure_blocks_pr(self) -> None:
+        backend = FakeBackend(verify_static_ok=False)
+        result = await self._run_workflow(
+            backend, "wf-verify-fail", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "verify_failed")
+        self.assertEqual(result.pr_url, "")
+        self.assertIn("verify.md", backend.written)
+        self.assertIn("verify_static:spec/001", backend.calls)
+        self.assertNotIn("open_pr:spec/001", " ".join(backend.calls))
+
+    async def test_verify_ci_failure_blocks_pr(self) -> None:
+        backend = FakeBackend(
+            runs_plan=[
+                [CheckRun(name="backend", status="completed", conclusion="success", id=1)],
+                [CheckRun(name="backend", status="completed", conclusion="success", id=2)],
+                [
+                    CheckRun(name="backend", status="completed", conclusion="success", id=3),
+                    CheckRun(name="frontend", status="completed", conclusion="failure", id=4),
+                ],
+            ]
+        )
+        result = await self._run_workflow(
+            backend, "wf-verify-ci-fail", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "verify_failed")
+        self.assertEqual(result.pr_url, "")
+        self.assertIn("verify.md", backend.written)
+
+    async def test_verify_skipped_when_blocked(self) -> None:
+        backend = FakeBackend(check_plan=["red", "red", "red"])
+        result = await self._run_workflow(
+            backend, "wf-verify-skip", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertNotIn("verify_static:spec/001", backend.calls)
 
     async def test_blocked_run_updates_existing_pr_without_creating_one(self) -> None:
         backend = FakeBackend(check_plan=["red"])
