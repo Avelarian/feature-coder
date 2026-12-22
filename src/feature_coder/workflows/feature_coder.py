@@ -35,6 +35,7 @@ from ..models import (
     AgentRunResult,
     CheckStatus,
     Spec,
+    SpecPrUpdate,
     SpecRunResult,
     Ticket,
     TicketResult,
@@ -136,12 +137,19 @@ class FeatureCoderWorkflow:
                 result.status = "paused_max_tickets"
 
         result.total_cost_eur = spent
-        if result.status in ("completed", "paused_max_tickets"):
-            title = f"[{spec_id}] {spec.title}"
-            body = self._pr_body(result)
-            result.pr_url = await self._call(
-                open_pr_activity, spec_branch, BASE_BRANCH, title, body
-            )
+        execution_id = workflows.get_execution_id()
+        if execution_id is None:
+            raise RuntimeError("workflow execution ID is unavailable")
+        update = SpecPrUpdate(
+            spec_id=spec_id,
+            status=result.status,
+            integrated_ticket_ids=tuple(t.id for t in tickets if t.id in done),
+            execution_id=execution_id,
+            run_cost_eur=spent,
+            create=result.status in ("completed", "paused_max_tickets"),
+        )
+        title = f"[{spec_id}] {spec.title}"
+        result.pr_url = await self._call(open_pr_activity, spec_branch, BASE_BRANCH, title, update)
         self._status = result.status
         self._ticket_deadline = None
         return result
@@ -459,14 +467,3 @@ class FeatureCoderWorkflow:
     def _report(self, *parts: str) -> str:
         notes = "\n".join(self._infra_notes)
         return "\n".join(part for part in (*parts, notes) if part)
-
-    def _pr_body(self, result: SpecRunResult) -> str:
-        lines = ["## Summary", f"- Spec `{result.spec_id}`, status: {result.status}", ""]
-        lines.append("## Tickets")
-        for ticket in result.tickets:
-            lines.append(
-                f"- {ticket.ticket_id}: {ticket.status} after {ticket.attempts} attempt(s)"
-            )
-        lines.append("")
-        lines.append(f"Total cost: EUR {result.total_cost_eur:.4f}")
-        return "\n".join(lines)

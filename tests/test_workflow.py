@@ -27,9 +27,11 @@ from feature_coder.models import (
     IntegrationDiverged,
     PreparedBranch,
     Spec,
+    SpecPrUpdate,
     SpecRunResult,
     Ticket,
 )
+from feature_coder.pr_body import render_pr_body
 from feature_coder.workflows.feature_coder import FeatureCoderWorkflow
 
 SPEC = Spec(spec_id="001", title="Family bank core", status="draft", body="Body with breakdown")
@@ -321,8 +323,12 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         return ticket_id in backend.integrated
 
     @act
-    async def open_pr_activity(head: str, base: str, title: str, body: str) -> str:
-        backend.calls.append(f"open_pr:{head}")
+    async def open_pr_activity(head: str, base: str, title: str, update: SpecPrUpdate) -> str:
+        del base, title
+        backend.calls.append(f"open_pr:{head}:create={update.create}")
+        if head not in backend.prs and not update.create:
+            return ""
+        body = render_pr_body(backend.pr_bodies.get(head), update)
         backend.pr_bodies[head] = body
         if head not in backend.prs:
             backend.prs[head] = f"https://github.com/x/y/pull/{len(backend.prs) + 1}"
@@ -421,7 +427,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result.tickets), 2)
         self.assertTrue(all(t.status == "green" and t.attempts == 1 for t in result.tickets))
         self.assertTrue(result.pr_url.startswith("https://"))
-        self.assertIn("open_pr:spec/001", backend.calls)
+        self.assertIn("open_pr:spec/001:create=True", backend.calls)
         self.assertEqual(backend.calls[0], "check_github_token")
         written_sha = "written-sha-ticket/001-T1-a1"
         self.assertEqual(result.tickets[0].commit_sha, written_sha)
@@ -559,7 +565,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("422", error_text)
         self.assertIn("fast-forward refused", error_text)
         self.assertEqual(backend.calls.count("run_ticket:T1:a1"), 1)
-        self.assertNotIn("open_pr:spec/001", backend.calls)
+        self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
 
     async def test_five_infra_failures_pause_then_resume(self) -> None:
         backend = FakeBackend(run_infra_plan=[InfraError("infra: sandbox 500") for _ in range(5)])
@@ -650,7 +656,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
             [0, 1],
         )
         self.assertFalse(any(call.startswith("write_changes:") for call in backend.calls))
-        self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
+        self.assertIn("open_pr:spec/001:create=False", backend.calls)
+        self.assertEqual(backend.prs, {})
         self.assertNotIn("questions.md", backend.written)
 
     async def test_prepared_attempt_branch_is_used(self) -> None:
@@ -689,7 +696,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3-attempt limit", result.tickets[0].report)
         self.assertFalse(any(call.startswith("run_ticket:") for call in backend.calls))
         self.assertFalse(any(call.startswith("write_changes:") for call in backend.calls))
-        self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
+        self.assertIn("open_pr:spec/001:create=False", backend.calls)
+        self.assertEqual(backend.prs, {})
 
     async def test_integration_divergence_returns_status_and_both_shas(self) -> None:
         source_sha = "written-sha-ticket/001-T1-a1"
@@ -717,7 +725,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("spec-sha", ticket.report)
         self.assertIn(source_sha, ticket.report)
         self.assertIn("integration_diverged", ticket.report)
-        self.assertFalse(any(call.startswith("open_pr:") for call in backend.calls))
+        self.assertIn("open_pr:spec/001:create=False", backend.calls)
+        self.assertEqual(backend.prs, {})
 
     async def test_fail_fix_then_green(self) -> None:
         backend = FakeBackend(check_plan=["red", "red", "green"])
@@ -738,6 +747,25 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tickets[0].status, "blocked")
         self.assertEqual(result.tickets[0].attempts, 3)
         self.assertEqual(result.pr_url, "")
+
+    async def test_blocked_run_updates_existing_pr_without_creating_one(self) -> None:
+        backend = FakeBackend(check_plan=["red"])
+        backend.prs["spec/001"] = "https://github.com/x/y/pull/9"
+        backend.pr_bodies["spec/001"] = "Total cost: EUR 0.2500"
+
+        result = await self._run_workflow(
+            backend,
+            "wf-blocked-existing-pr",
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.pr_url, "https://github.com/x/y/pull/9")
+        self.assertEqual(len(backend.prs), 1)
+        self.assertIn("open_pr:spec/001:create=False", backend.calls)
+        body = backend.pr_bodies["spec/001"]
+        self.assertIn("status: blocked", body)
+        self.assertIn("Total recorded cost: EUR 0.5500", body)
 
     async def test_questions_pause_on_answers_signal(self) -> None:
         backend = FakeBackend(questions="Why is the sky blue?", check_plan=["green"])
@@ -801,9 +829,13 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         model_calls = [call for call in backend.calls if call.startswith("run_ticket:")]
         self.assertEqual(model_calls, ["run_ticket:T4:a1"])
         self.assertTrue(result.pr_url.startswith("https://"))
-        self.assertIn("open_pr:spec/001", backend.calls)
+        self.assertIn("open_pr:spec/001:create=True", backend.calls)
         self.assertIn("paused_max_tickets", backend.pr_bodies["spec/001"])
-        self.assertIn("Total cost: EUR 0.1000", backend.pr_bodies["spec/001"])
+        body = backend.pr_bodies["spec/001"]
+        for ticket_id in ("T1", "T2", "T3", "T4"):
+            self.assertIn(f"- {ticket_id}: integrated", body)
+        self.assertNotIn("- T5: integrated", body)
+        self.assertIn("Total recorded cost: EUR 0.1000", body)
 
     async def test_max_tickets_pauses_after_two_new_integrations(self) -> None:
         backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
@@ -905,6 +937,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r1.pr_url, r2.pr_url)
         self.assertEqual(len(backend.prs), 1)
+        self.assertIn("Total recorded cost: EUR 0.4000", backend.pr_bodies["spec/001"])
 
 
 if __name__ == "__main__":

@@ -35,8 +35,10 @@ from .models import (
     FileChange,
     PreparedBranch,
     Spec,
+    SpecPrUpdate,
     Ticket,
 )
+from .pr_body import render_pr_body
 
 if TYPE_CHECKING:
     from .agent_hooks import SessionTracker
@@ -515,7 +517,7 @@ def protected_paths_untouched(files: list[str]) -> bool:
     return not any(f == p or f.startswith(p) for f in files for p in PROTECTED_PATHS)
 
 
-async def open_pr(head: str, base: str, title: str, body: str) -> str:
+async def open_pr(head: str, base: str, title: str, update: SpecPrUpdate) -> str:
     """Create or update a PR and return its validated URL."""
     owner = TARGET_REPO.split("/", 1)[0]
     existing = await _rest(
@@ -524,6 +526,11 @@ async def open_pr(head: str, base: str, title: str, body: str) -> str:
         params={"state": "open", "head": f"{owner}:{head}"},
     )
     pulls = existing.json()
+    if not pulls and not update.create:
+        return ""
+    raw_body = pulls[0].get("body") if pulls else None
+    existing_body = raw_body if isinstance(raw_body, str) else None
+    body = render_pr_body(existing_body, update)
     if pulls:
         number = int(pulls[0]["number"])
         response = await _rest(
