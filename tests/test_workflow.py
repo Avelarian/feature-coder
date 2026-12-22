@@ -27,6 +27,7 @@ from feature_coder.models import (
     IntegrationDiverged,
     JudgeResult,
     PreparedBranch,
+    ReviewAxisResult,
     Spec,
     SpecPrUpdate,
     SpecRunResult,
@@ -352,6 +353,35 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         )
 
     @act
+    async def read_text_activity(path: str, branch: str) -> str:
+        backend.calls.append(f"read_text:{path}:{branch}")
+        if path == "AGENTS.md":
+            raise GitHubHardError("not found", status_code=404, body_excerpt="")
+        return ""
+
+    @act
+    async def review_axis(
+        axis: str,
+        spec: Spec,
+        tickets_md: str,
+        agents_md: str,
+        spec_branch: str,
+        verify_log: str,
+        spent_before_eur: float = 0.0,
+    ) -> ReviewAxisResult:
+        backend.calls.append(f"review_axis:{axis}")
+        return ReviewAxisResult(
+            axis=axis,
+            findings=(),
+            summary=f"{axis} review: no findings",
+            cost_eur=0.0,
+        )
+
+    @act
+    async def post_pr_comment_activity(pr_url: str, body: str) -> None:
+        backend.calls.append(f"post_comment:{pr_url}")
+
+    @act
     async def fast_forward_activity(
         target: str,
         source: str,
@@ -392,6 +422,9 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         protected_check,
         judge_ticket,
         verify_static,
+        read_text_activity,
+        review_axis,
+        post_pr_comment_activity,
         fast_forward_activity,
         open_pr_activity,
         ticket_integrated,
@@ -873,6 +906,26 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.status, "blocked")
         self.assertNotIn("verify_static:spec/001", backend.calls)
+
+    async def test_review_comment_posted_on_completed_pr(self) -> None:
+        backend = FakeBackend()
+        result = await self._run_workflow(
+            backend, "wf-review", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertIn("review_axis:standards", backend.calls)
+        self.assertIn("review_axis:spec", backend.calls)
+        comment_calls = [c for c in backend.calls if c.startswith("post_comment:")]
+        self.assertEqual(len(comment_calls), 1)
+
+    async def test_review_skipped_when_verify_failed(self) -> None:
+        backend = FakeBackend(verify_static_ok=False)
+        result = await self._run_workflow(
+            backend, "wf-review-skip", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "verify_failed")
+        self.assertNotIn("review_axis:standards", backend.calls)
+        self.assertNotIn("review_axis:spec", backend.calls)
 
     async def test_blocked_run_updates_existing_pr_without_creating_one(self) -> None:
         backend = FakeBackend(check_plan=["red"])

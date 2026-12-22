@@ -38,6 +38,7 @@ from .models import (
     Finding,
     JudgeResult,
     PreparedBranch,
+    ReviewAxisResult,
     Spec,
     SpecPrUpdate,
     Ticket,
@@ -590,6 +591,11 @@ class JudgeOutput(BaseModel):
     feedback: str
 
 
+class ReviewOutput(BaseModel):
+    findings: list[JudgeFinding]
+    summary: str
+
+
 async def get_diff(base: str, head: str) -> str:
     """Unified diff text between two branches via the GitHub compare API."""
     response = await _rest(
@@ -855,3 +861,112 @@ async def run_judge(
             )
         finally:
             await asyncio.shield(_cancel_agent_session(agent, tracker, result))
+
+
+async def run_review_axis(
+    *,
+    axis: str,
+    spec: Spec,
+    tickets_md: str,
+    agents_md: str,
+    spec_branch: str,
+    verify_log: str,
+    usage_reporter: UsageReporter | None = None,
+) -> ReviewAxisResult:
+    """Run one spec-level review axis. Single LLM call, no sandbox."""
+    from mistralai import agents
+
+    from .agent_hooks import SessionTracker
+    from .review import (
+        REVIEW_MODEL,
+        build_review_prompt,
+        build_spec_reviewer,
+        build_standards_reviewer,
+    )
+
+    reporter = usage_reporter or UsageReporter(REVIEW_MODEL)
+    tracker = SessionTracker()
+    if axis == "standards":
+        agent = build_standards_reviewer(
+            usage_reporter=reporter.report,
+            session_tracker=tracker,
+        )
+    elif axis == "spec":
+        agent = build_spec_reviewer(
+            usage_reporter=reporter.report,
+            session_tracker=tracker,
+        )
+    else:
+        raise ValueError(f"unknown review axis: {axis}")
+
+    diff = await get_diff(BASE_BRANCH, spec_branch)
+    prompt = build_review_prompt(
+        spec_body=spec.body,
+        tickets_md=tickets_md,
+        agents_md=agents_md,
+        diff=diff,
+        verify_log=verify_log,
+    )
+
+    idempotency_key = f"feature-coder-review-{axis}/{spec.spec_id}/{spec_branch}"
+    result: Any = None
+    with _agent_model_key():
+        try:
+            result = await agent.run(
+                prompt,
+                output_type=ReviewOutput,
+                on_event=tracker.on_event,
+                idempotency_key=idempotency_key,
+            )
+            if isinstance(result, (agents.Busy, agents.Running)):
+                raise InfraError(f"infra: {axis} review turn is still running")
+            reporter.validate()
+            cost_eur = reporter.snapshot().cost_eur
+            if isinstance(result, agents.Failed):
+                error = result.error
+                message = f"{axis} review turn failed: {error.message}"
+                if error.retryable or error.code in _AGENT_INFRA_ERROR_CODES:
+                    return ReviewAxisResult(
+                        axis=axis,
+                        findings=(),
+                        summary=message,
+                        cost_eur=cost_eur,
+                    )
+                raise RuntimeError(message)
+            output = getattr(result, "output", None)
+            if not isinstance(output, ReviewOutput):
+                raise RuntimeError(f"{axis} review did not return structured output: {result!r}")
+            return ReviewAxisResult(
+                axis=axis,
+                findings=tuple(
+                    Finding(
+                        severity=f.severity,
+                        file=f.file,
+                        line=f.line,
+                        message=f.message,
+                    )
+                    for f in output.findings
+                ),
+                summary=output.summary,
+                cost_eur=cost_eur,
+            )
+        finally:
+            await asyncio.shield(_cancel_agent_session(agent, tracker, result))
+
+
+async def post_pr_comment(pr_url: str, body: str) -> None:
+    """Post a comment on a GitHub PR. pr_url is the full HTTPS URL."""
+    parts = pr_url.rstrip("/").split("/")
+    try:
+        number = int(parts[-1])
+    except (ValueError, IndexError) as error:
+        raise GitHubHardError(
+            f"invalid PR URL for comment: {pr_url}",
+            status_code=0,
+            body_excerpt="",
+        ) from error
+    await _rest(
+        "POST",
+        f"/repos/{TARGET_REPO}/issues/{number}/comments",
+        json={"body": body},
+    )
