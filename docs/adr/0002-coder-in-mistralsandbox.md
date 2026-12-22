@@ -11,8 +11,9 @@ changes, then returns the actual head SHA.
 
 Slice checks come from GitHub Actions check-run polling on that worker-written
 SHA. Protected-path checks and fast-forward also use the same SHA. Only required
-checks decide the verdict; pending or missing required checks use infra backoff,
-with a 30-minute CI timeout.
+checks decide the verdict. Pending or missing required checks wait on a workflow
+timer without consuming infra retries. CI has a configurable timeout, default 30
+minutes; CI timeout and GitHub 5xx/timeouts use infra backoff.
 
 ## Per-project images
 
@@ -45,7 +46,8 @@ the full required suite. Egress hardening is deferred until after that run.
 ## Idempotency and cleanup
 
 `Agent.run` uses an idempotency key per spec, ticket, and attempt. The worker
-uses a separate key for the atomic write. Completed turns cancel the session in
-`finally`; `Busy` and `Running` turns stay active for an idempotent retry and
-raise infrastructure errors. Token-usage cost accounting and the hard cost cap
-are unchanged.
+uses a separate key for the atomic write. Every exit path cancels the session,
+including infrastructure exceptions and `Busy`/`Running` outcomes, and logs its
+ID and actual final status. Retries preserve the existing idempotency-generation
+rules. Long activities emit immediate and background heartbeats with live details;
+the coder's usage hook publishes cost snapshots as defined in ADR 0004.
