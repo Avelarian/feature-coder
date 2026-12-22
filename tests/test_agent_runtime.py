@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,6 +36,7 @@ async def call_runtime(
     agent: MagicMock,
     ticket: Ticket = TICKET,
     attempt: int = 1,
+    idempotency_generation: int = 0,
 ) -> tuple[AgentRunResult, MagicMock]:
     with (
         patch("feature_coder.agent.build_coder_agent", return_value=agent) as builder,
@@ -46,6 +48,7 @@ async def call_runtime(
             f"ticket/001-{ticket.id}-a{attempt}",
             attempt,
             "previous report" if attempt > 1 else "",
+            idempotency_generation,
         )
     return result, builder
 
@@ -97,6 +100,8 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertIn("null", prompt)
         self.assertIn("no Postgres", prompt)
         self.assertIn("CI judges", prompt)
+        self.assertIn("infrastructure_error", prompt)
+        self.assertIn("questions is only for spec ambiguities", prompt)
         self.assertIn("Done when: Authenticated callers receive 201.", prompt)
         agent.session.assert_called_once_with("session-1")
         session.cancel.assert_awaited_once_with()
@@ -145,6 +150,84 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             await call_runtime(agent)
 
         session.cancel.assert_awaited_once_with()
+
+    async def test_agent_reported_infrastructure_error_returns_cost_and_cancels(self) -> None:
+        output = CoderOutput(
+            changes=[CoderFileChange(path="src/ignored.rs", content="must not be written")],
+            report="blocked by sandbox",
+            questions="This must not become a spec question",
+            infrastructure_error="file_system helper invalid syntax",
+        )
+        agent, session = make_agent(output)
+
+        async def run_with_usage(*args: Any, **kwargs: Any) -> Any:
+            del args
+            await kwargs["on_event"](SimpleNamespace(usage=SimpleNamespace(total_tokens=1_000_000)))
+            return SimpleNamespace(output=output, session_id="session-1")
+
+        agent.run = AsyncMock(side_effect=run_with_usage)
+
+        result, _ = await call_runtime(agent)
+
+        self.assertEqual(result.infrastructure_error, "file_system helper invalid syntax")
+        self.assertEqual(result.questions, "")
+        self.assertEqual(result.changes, ())
+        self.assertEqual(result.cost_eur, gitio.PRICE_EUR_PER_1M_TOKENS)
+        session.cancel.assert_awaited_once_with()
+
+    async def test_failed_tool_unavailable_is_infra_even_when_not_retryable(self) -> None:
+        agent, session = make_agent(None)
+        agent.run = AsyncMock(
+            return_value=agents.Failed(
+                session_id="session-1",
+                turn_id="turn-1",
+                cursor="cursor",
+                text=None,
+                error=agents.ProtocolError(
+                    message="tool unavailable",
+                    code="capability_unavailable",
+                    retryable=False,
+                ),
+            )
+        )
+
+        result, _ = await call_runtime(agent)
+
+        self.assertIn("tool unavailable", result.infrastructure_error)
+        self.assertEqual(result.questions, "")
+        session.cancel.assert_awaited_once_with()
+
+    async def test_command_failure_is_not_infrastructure(self) -> None:
+        agent, session = make_agent(None)
+        agent.run = AsyncMock(
+            return_value=agents.Failed(
+                session_id="session-1",
+                turn_id="turn-1",
+                cursor="cursor",
+                text=None,
+                error=agents.ProtocolError(
+                    message="command failed",
+                    code="command_failed",
+                    retryable=False,
+                ),
+            )
+        )
+
+        with self.assertRaises(RuntimeError) as raised:
+            await call_runtime(agent)
+
+        self.assertNotIsInstance(raised.exception, InfraError)
+        session.cancel.assert_awaited_once_with()
+
+    async def test_completed_failure_generation_is_in_idempotency_key(self) -> None:
+        agent, _ = make_agent(CoderOutput(changes=[], report="done"))
+
+        await call_runtime(agent, attempt=3, idempotency_generation=2)
+
+        self.assertEqual(
+            agent.run.await_args.kwargs["idempotency_key"],
+            "feature-coder-agent/001/T4/a3/i2",
+        )
 
     async def test_retry_uses_the_same_idempotency_key(self) -> None:
         agent, session = make_agent(CoderOutput(changes=[], report="done"))

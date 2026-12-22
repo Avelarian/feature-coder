@@ -51,6 +51,10 @@ class TicketOutcome(TypedDict):
     ticket_result: TicketResult
 
 
+class _CostCapReached(Exception):
+    pass
+
+
 @workflows.workflow.define(name="feature_coder", execution_timeout=timedelta(days=7))
 class FeatureCoderWorkflow:
     def __init__(self) -> None:
@@ -172,9 +176,47 @@ class FeatureCoderWorkflow:
             attempt = attempts + 1
             branch = f"ticket/{spec.spec_id}-{ticket.id}-a{attempt}"
             await self._call(ensure_branch_activity, spec_branch, branch)
-            run: AgentRunResult = await self._call(
-                run_ticket, spec, ticket, branch, attempt, fix_report
-            )
+
+            def run_ticket_args(
+                generation: int,
+                spec: Spec = spec,
+                ticket: Ticket = ticket,
+                branch: str = branch,
+                attempt: int = attempt,
+                fix_report: str = fix_report,
+            ) -> tuple[Any, ...]:
+                return (spec, ticket, branch, attempt, fix_report, generation)
+
+            def agent_infra_reason(run: AgentRunResult) -> str | None:
+                nonlocal cost
+                if not run.infrastructure_error:
+                    return None
+                cost += run.cost_eur
+                if decisions.is_capped(spent_so_far + cost, cap_eur):
+                    raise _CostCapReached
+                return f"infra: coder sandbox/tool failure: {run.infrastructure_error}"
+
+            try:
+                run: AgentRunResult = await self._call(
+                    run_ticket,
+                    *run_ticket_args(0),
+                    retry_args=run_ticket_args,
+                    agent_infra_result=agent_infra_reason,
+                )
+            except _CostCapReached:
+                self._ticket_deadline = None
+                return TicketOutcome(
+                    status="capped",
+                    cost=cost,
+                    ticket_result=TicketResult(
+                        ticket_id=ticket.id,
+                        status="blocked",
+                        attempts=attempts,
+                        commit_sha="",
+                        report="cost cap reached",
+                        cost_eur=cost,
+                    ),
+                )
             attempts = attempt
             cost += run.cost_eur
             written_sha = await self._call(
@@ -260,9 +302,12 @@ class FeatureCoderWorkflow:
         *args: Any,
         timeout: timedelta | None = None,
         infra_result: Callable[[T], str | None] | None = None,
+        retry_args: Callable[[int], tuple[Any, ...]] | None = None,
+        agent_infra_result: Callable[[T], str | None] | None = None,
     ) -> T:
         activity_name = getattr(activity, "__name__", type(activity).__name__)
         deadline = workflows.workflow.now() + timeout if timeout is not None else None
+        generation = 0
         while True:
             now = workflows.workflow.now()
             if self._ticket_deadline is not None and now >= self._ticket_deadline:
@@ -275,13 +320,19 @@ class FeatureCoderWorkflow:
                 await self._record_infra(f"{activity_name} TimeoutError: CI timeout")
                 assert timeout is not None
                 deadline = workflows.workflow.now() + timeout
+            current_args = args if generation == 0 or retry_args is None else retry_args(generation)
             try:
-                result = await activity(*args)
+                result = await activity(*current_args)
             except Exception as error:
                 if not is_infra_error(error):
                     raise
                 cause = root_error(error)
                 await self._record_infra(f"{activity_name} {type(cause).__name__}: {cause}")
+                continue
+            agent_reason = agent_infra_result(result) if agent_infra_result is not None else None
+            if agent_reason is not None:
+                generation += 1
+                await self._record_infra(f"{activity_name} agent infrastructure: {agent_reason}")
                 continue
             reason = infra_result(result) if infra_result is not None else None
             if reason is None:

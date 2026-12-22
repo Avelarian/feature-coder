@@ -17,7 +17,8 @@ BASE_INSTRUCTIONS = """You are the coder agent of the feature-coder chain.
 You work in a throwaway MistralSandbox with a fresh public clone of the target repo.
 Implement exactly one ticket, test-driven, inside its declared scope.
 Do not commit or push. Never touch protected paths or the default branch.
-Return complete file changes, a report, and any questions in the required JSON output.
+Return complete file changes, a report, spec questions, and infrastructure errors in the
+required JSON output.
 """
 
 FIX_MODE_INSTRUCTIONS = """
