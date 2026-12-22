@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 
 from feature_coder import gitio
+from feature_coder.constants import BASE_BRANCH
 from feature_coder.errors import (
     GitHubHardError,
     GitHubInfraError,
@@ -57,8 +58,20 @@ def integration_rest(branches: list[str], statuses: dict[str, str]) -> AsyncMock
     async def fake_rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
         if path.endswith("/branches"):
             return json_response([{"name": branch} for branch in branches])
+        if path.endswith(f"/compare/{BASE_BRANCH}...spec/001"):
+            return json_response({"status": "identical"})
         branch = path.rsplit("...", 1)[-1]
         return json_response({"status": statuses[branch]})
+
+    return AsyncMock(side_effect=fake_rest)
+
+
+def comparison_rest(branches: list[str], comparisons: dict[str, dict[str, Any]]) -> AsyncMock:
+    async def fake_rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
+        if path.endswith("/branches"):
+            return json_response([{"name": branch} for branch in branches])
+        comparison = path.rsplit("/compare/", 1)[-1]
+        return json_response(comparisons[comparison])
 
     return AsyncMock(side_effect=fake_rest)
 
@@ -394,7 +407,7 @@ class TestTicketIntegrated(unittest.IsolatedAsyncioTestCase):
             result = await gitio.ticket_integrated("spec/001", "001", "T1")
 
         self.assertFalse(result)
-        self.assertEqual(rest.await_count, 3)
+        self.assertEqual(rest.await_count, 4)
 
     async def test_no_attempt_branches_is_not_integrated(self) -> None:
         rest = integration_rest([], {})
@@ -403,6 +416,40 @@ class TestTicketIntegrated(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result)
         self.assertEqual(rest.await_count, 1)
+
+    async def test_empty_attempt_is_not_integrated_when_spec_is_unmerged(self) -> None:
+        branch = "ticket/001-T4-a1"
+        rest = comparison_rest(
+            [branch],
+            {
+                "main...spec/001": {"status": "ahead", "ahead_by": 2, "behind_by": 0},
+                f"main...{branch}": {"status": "identical", "ahead_by": 0, "behind_by": 0},
+                f"spec/001...{branch}": {"status": "behind", "ahead_by": 0, "behind_by": 2},
+            },
+        )
+
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ticket_integrated("spec/001", "001", "T4")
+
+        self.assertFalse(result)
+        self.assertEqual(rest.await_count, 3)
+
+    async def test_real_integrated_attempt_counts_when_spec_is_unmerged(self) -> None:
+        branch = "ticket/001-T3-a1"
+        rest = comparison_rest(
+            [branch],
+            {
+                "main...spec/001": {"status": "ahead", "ahead_by": 2, "behind_by": 0},
+                f"main...{branch}": {"status": "behind", "ahead_by": 0, "behind_by": 7},
+                f"spec/001...{branch}": {"status": "behind", "ahead_by": 0, "behind_by": 9},
+            },
+        )
+
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ticket_integrated("spec/001", "001", "T3")
+
+        self.assertTrue(result)
+        self.assertEqual(rest.await_count, 4)
 
 
 class TestCoderPrompt(unittest.TestCase):

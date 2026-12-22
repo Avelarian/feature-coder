@@ -22,7 +22,9 @@ or setup scripts. Worker Git operations have no sandbox fallback.
 
 Branches are `ticket/<spec>-<id>-a<n>` and `spec/<id>`; never the default
 branch. Updating an existing PR by head branch keeps retries and restarts
-from opening duplicates.
+from opening duplicates. While a spec is unmerged, integration checks ignore
+attempt branches identical to `main`, so a failed setup-only attempt does not
+mark its ticket complete.
 
 ## Atomic file-change amendment
 
