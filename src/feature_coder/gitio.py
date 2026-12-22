@@ -32,6 +32,8 @@ from .file_changes import validate_file_changes
 from .models import (
     AgentRunResult,
     CheckRun,
+    DiffFileInfo,
+    DiffStats,
     FileChange,
     Finding,
     JudgeResult,
@@ -596,6 +598,27 @@ async def get_diff(base: str, head: str) -> str:
         headers={"Accept": "application/vnd.github.diff"},
     )
     return response.text
+
+
+async def get_diff_stats(base: str, head: str) -> DiffStats:
+    """Per-file diff stats between two branches via the GitHub compare API."""
+    response = await _rest("GET", f"/repos/{TARGET_REPO}/compare/{base}...{head}")
+    raw_files = response.json().get("files", [])
+    files = tuple(
+        DiffFileInfo(
+            filename=str(f.get("filename", "")),
+            status=str(f.get("status", "modified")),
+            additions=int(f.get("additions", 0)),
+            deletions=int(f.get("deletions", 0)),
+            patch=str(f.get("patch", "") or ""),
+        )
+        for f in raw_files
+    )
+    return DiffStats(
+        files=files,
+        total_additions=sum(f.additions for f in files),
+        total_deletions=sum(f.deletions for f in files),
+    )
 
 
 async def _final_session_status(session_id: str) -> str:

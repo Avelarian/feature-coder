@@ -17,6 +17,7 @@ from typing_extensions import TypedDict
 from .. import decisions, parsing
 from ..activities import (
     check_github_token_activity,
+    commit_sha,
     ensure_branch_activity,
     fast_forward_activity,
     judge_ticket,
@@ -27,6 +28,7 @@ from ..activities import (
     read_tickets,
     run_ticket,
     ticket_integrated,
+    verify_static,
     write_file_changes_activity,
     write_spec_file,
 )
@@ -66,6 +68,8 @@ class FeatureCoderWorkflow:
         self._status = "running"
         self._infra_backoff_base_seconds = decisions.INFRA_BACKOFF_BASE_SECONDS
         self._ci_timeout_seconds = decisions.CI_TIMEOUT_SECONDS
+        self._max_diff_lines = decisions.DEFAULT_MAX_DIFF_LINES
+        self._max_diff_files = decisions.DEFAULT_MAX_DIFF_FILES
         self._consecutive_infra = 0
         self._ticket_deadline: datetime | None = None
         self._infra_notes: list[str] = []
@@ -94,6 +98,8 @@ class FeatureCoderWorkflow:
         infra_backoff_base_seconds: int = decisions.INFRA_BACKOFF_BASE_SECONDS,
         max_tickets: int | None = None,
         ci_timeout_seconds: int = decisions.CI_TIMEOUT_SECONDS,
+        max_diff_lines: int = decisions.DEFAULT_MAX_DIFF_LINES,
+        max_diff_files: int = decisions.DEFAULT_MAX_DIFF_FILES,
     ) -> SpecRunResult:
         decisions.validate_max_tickets(max_tickets)
         decisions.validate_ci_timeout_seconds(ci_timeout_seconds)
@@ -101,6 +107,8 @@ class FeatureCoderWorkflow:
         self._status = "running"
         self._infra_backoff_base_seconds = infra_backoff_base_seconds
         self._ci_timeout_seconds = ci_timeout_seconds
+        self._max_diff_lines = max_diff_lines
+        self._max_diff_files = max_diff_files
         await self._call(check_github_token_activity)
         spec = await self._call(load_spec, spec_id)
         spec_branch = f"spec/{spec_id}"
@@ -139,6 +147,43 @@ class FeatureCoderWorkflow:
                 result.status = "paused_max_tickets"
 
         result.total_cost_eur = spent
+
+        if result.status == "completed":
+            verify = await self._call(
+                verify_static,
+                spec_branch,
+                BASE_BRANCH,
+                self._max_diff_lines,
+                self._max_diff_files,
+            )
+            if not verify.static_ok:
+                await self._call(
+                    write_spec_file,
+                    spec.spec_id,
+                    spec_branch,
+                    "verify.md",
+                    f"# Verify failed\n\n## Static checks\n\n{verify.static_log}",
+                )
+                result.status = "verify_failed"
+                self._status = result.status
+                self._ticket_deadline = None
+                return result
+
+            spec_sha = await self._call(commit_sha, spec_branch)
+            ci = await self._poll_ci(spec_sha, ("backend", "frontend"))
+            if ci.state != "green":
+                await self._call(
+                    write_spec_file,
+                    spec.spec_id,
+                    spec_branch,
+                    "verify.md",
+                    f"# Verify failed\n\n## Static checks\n\nOK\n\n## CI\n\n{ci.state}: {ci.log}",
+                )
+                result.status = "verify_failed"
+                self._status = result.status
+                self._ticket_deadline = None
+                return result
+
         execution_id = workflows.get_execution_id()
         if execution_id is None:
             raise RuntimeError("workflow execution ID is unavailable")

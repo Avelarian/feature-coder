@@ -13,6 +13,7 @@ from .git import (
 )
 from .review import judge_ticket
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
+from .verify import verify_static
 
 __all__ = [
     "check_github_token_activity",
@@ -28,6 +29,7 @@ __all__ = [
     "read_tickets",
     "run_ticket",
     "ticket_integrated",
+    "verify_static",
     "write_file_activity",
     "write_file_changes_activity",
     "write_spec_file",
