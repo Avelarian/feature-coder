@@ -39,7 +39,7 @@ class TestApproverAgentBuilder(unittest.TestCase):
             build_approver_agent()
         kwargs = agent_class.call_args.kwargs
         self.assertNotIn("environment", kwargs)
-        self.assertEqual(kwargs["max_iterations"], 1)
+        self.assertEqual(kwargs["max_iterations"], 5)
 
     def test_approver_has_usage_meter_hook(self) -> None:
         from feature_coder.agent_hooks import UsageMeterHook

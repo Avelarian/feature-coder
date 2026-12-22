@@ -146,14 +146,14 @@ class TestReviewAgentBuilders(unittest.TestCase):
             build_standards_reviewer()
         kwargs = agent_class.call_args.kwargs
         self.assertNotIn("environment", kwargs)
-        self.assertEqual(kwargs["max_iterations"], 1)
+        self.assertEqual(kwargs["max_iterations"], 5)
 
     def test_spec_reviewer_no_sandbox(self) -> None:
         with patch("feature_coder.review.agents.Agent") as agent_class:
             build_spec_reviewer()
         kwargs = agent_class.call_args.kwargs
         self.assertNotIn("environment", kwargs)
-        self.assertEqual(kwargs["max_iterations"], 1)
+        self.assertEqual(kwargs["max_iterations"], 5)
 
     def test_standards_instructions_mention_security(self) -> None:
         self.assertIn("security", STANDARDS_INSTRUCTIONS.lower())

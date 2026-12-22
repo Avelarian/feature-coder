@@ -114,7 +114,7 @@ def _build_review_agent(
         model=model,
         name=name,
         instructions=instructions,
-        max_iterations=1,
+        max_iterations=5,
         hooks=[
             UsageMeterHook(
                 model=model,
