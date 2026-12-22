@@ -990,6 +990,36 @@ def _pr_number(pr_url: str) -> int:
         ) from error
 
 
+async def get_pr_head_branch(pr_number: int) -> str:
+    """Get the head branch name of a PR."""
+    response = await _rest("GET", f"/repos/{TARGET_REPO}/pulls/{pr_number}")
+    data = response.json()
+    head = data.get("head", {})
+    ref = head.get("ref", "")
+    if not ref:
+        raise GitHubHardError(
+            f"PR #{pr_number} has no head branch",
+            status_code=0,
+            body_excerpt="",
+        )
+    return str(ref)
+
+
+async def get_pr_base_branch(pr_number: int) -> str:
+    """Get the base branch name of a PR."""
+    response = await _rest("GET", f"/repos/{TARGET_REPO}/pulls/{pr_number}")
+    data = response.json()
+    base = data.get("base", {})
+    ref = base.get("ref", "")
+    if not ref:
+        raise GitHubHardError(
+            f"PR #{pr_number} has no base branch",
+            status_code=0,
+            body_excerpt="",
+        )
+    return str(ref)
+
+
 async def approve_pr(pr_url: str, body: str) -> None:
     """Approve a GitHub PR via the reviews API."""
     number = _pr_number(pr_url)

@@ -24,6 +24,20 @@ async def read_text_activity(path: str, branch: str) -> str:
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def get_pr_head_branch_activity(pr_number: int) -> str:
+    from .. import gitio
+
+    return await gitio.get_pr_head_branch(pr_number)
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def get_pr_base_branch_activity(pr_number: int) -> str:
+    from .. import gitio
+
+    return await gitio.get_pr_base_branch(pr_number)
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def ensure_branch_activity(base: str, branch: str) -> PreparedBranch:
     from .. import gitio
 
