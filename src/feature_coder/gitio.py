@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import logging
 import os
 from collections.abc import Sequence
@@ -1222,7 +1223,8 @@ async def run_ticket_review(
         tickets_md=tickets_md,
     )
 
-    idempotency_key = f"feature-coder-ticket-review/{spec.spec_id}"
+    content_hash = hashlib.sha256(tickets_md.encode()).hexdigest()[:12]
+    idempotency_key = f"feature-coder-ticket-review/{spec.spec_id}/{content_hash}"
     result: Any = None
     with _agent_model_key():
         try:
