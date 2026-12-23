@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable
 
 from mistralai import agents
+from pydantic import BaseModel
 
 from .agent_hooks import (
     SessionTracker,
@@ -13,6 +14,7 @@ from .agent_hooks import (
     ToolCallTracker,
     ToolLoggingHook,
     UsageMeterHook,
+    make_structured_output_hook,
 )
 from .costing import UsageSnapshot, price_for_model
 from .models import Ticket
@@ -83,6 +85,7 @@ def build_coder_agent(
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
     diff_extractor: SandboxDiffExtractor | None = None,
+    output_model: type[BaseModel] | None = None,
 ) -> agents.Agent:
     price_for_model(CODER_MODEL)
     tracker = session_tracker or SessionTracker()
@@ -104,6 +107,8 @@ def build_coder_agent(
     ]
     if diff_extractor is not None:
         hooks.append(SandboxDiffExtractorHook(diff_extractor))
+    if output_model is not None:
+        hooks.append(make_structured_output_hook(output_model))
     return agents.Agent(
         model=CODER_MODEL,
         name="feature-coder-ticket",

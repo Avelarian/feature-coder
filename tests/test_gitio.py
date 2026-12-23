@@ -8,7 +8,6 @@ import httpx
 
 from feature_coder import gitio
 from feature_coder.activities.git import fast_forward_activity
-from feature_coder.constants import BASE_BRANCH
 from feature_coder.errors import (
     GitHubHardError,
     GitHubInfraError,
@@ -64,28 +63,6 @@ def client_returning(result: httpx.Response) -> MagicMock:
     client.__aexit__ = AsyncMock(return_value=None)
     client.request = AsyncMock(return_value=result)
     return client
-
-
-def integration_rest(branches: list[str], statuses: dict[str, str]) -> AsyncMock:
-    async def fake_rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
-        if path.endswith("/branches"):
-            return json_response([{"name": branch} for branch in branches])
-        if path.endswith(f"/compare/{BASE_BRANCH}...spec/001"):
-            return json_response({"status": "identical"})
-        branch = path.rsplit("...", 1)[-1]
-        return json_response({"status": statuses[branch]})
-
-    return AsyncMock(side_effect=fake_rest)
-
-
-def comparison_rest(branches: list[str], comparisons: dict[str, dict[str, Any]]) -> AsyncMock:
-    async def fake_rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
-        if path.endswith("/branches"):
-            return json_response([{"name": branch} for branch in branches])
-        comparison = path.rsplit("/compare/", 1)[-1]
-        return json_response(comparisons[comparison])
-
-    return AsyncMock(side_effect=fake_rest)
 
 
 class TestRest(unittest.IsolatedAsyncioTestCase):
@@ -539,82 +516,121 @@ class TestWriteVerification(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hasattr(gitio, "_run_git_script"))
 
 
+def commits_rest(commits: list[dict[str, Any]]) -> AsyncMock:
+    """Mock the GitHub commits listing endpoint for trailer-based ticket_integrated."""
+
+    async def fake_rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
+        if "/commits" in path and method == "GET":
+            return json_response(commits)
+        raise AssertionError(f"unexpected call: {method} {path}")
+
+    return AsyncMock(side_effect=fake_rest)
+
+
+def commit_with_message(message: str, sha: str = "abc123") -> dict[str, Any]:
+    return {
+        "sha": sha,
+        "commit": {
+            "message": message,
+            "author": {"name": "test", "email": "test@test.com", "date": "2026-01-01T00:00:00Z"},
+        },
+    }
+
+
 class TestTicketIntegrated(unittest.IsolatedAsyncioTestCase):
-    async def test_earlier_integrated_attempt_counts_when_latest_diverged(self) -> None:
-        branches = [
-            "ticket/001-T1-a1",
-            "ticket/001-T1-a2",
-            "ticket/001-T1-a3",
-        ]
-        rest = integration_rest(
-            branches,
-            {
-                "ticket/001-T1-a1": "behind",
-                "ticket/001-T1-a2": "identical",
-                "ticket/001-T1-a3": "diverged",
-            },
+    async def test_trailer_commit_on_spec_branch_is_integrated(self) -> None:
+        rest = commits_rest(
+            [
+                commit_with_message(
+                    "feature-coder: 001 T1 attempt 1\n\n"
+                    "Idempotency-Key: feature-coder-write/001/T1/a1\n"
+                    "Feature-Coder-Ticket: 001-T1"
+                ),
+                commit_with_message("chore: initial commit", sha="def456"),
+            ]
         )
         with patch.object(gitio, "_rest", rest):
             result = await gitio.ticket_integrated("spec/001", "001", "T1")
 
         self.assertTrue(result)
 
-    async def test_no_contained_attempt_is_not_integrated(self) -> None:
-        branches = ["ticket/001-T1-a1", "ticket/001-T1-a2"]
-        rest = integration_rest(
-            branches,
-            {
-                "ticket/001-T1-a1": "diverged",
-                "ticket/001-T1-a2": "ahead",
-            },
+    async def test_fresh_identical_branch_without_trailer_is_not_integrated(self) -> None:
+        """A branch created from spec but never worked on has no trailer commits."""
+        rest = commits_rest(
+            [
+                commit_with_message("fix(spec-002): broaden ticket scopes"),
+                commit_with_message("chore: initial commit", sha="def456"),
+            ]
         )
         with patch.object(gitio, "_rest", rest):
             result = await gitio.ticket_integrated("spec/001", "001", "T1")
 
         self.assertFalse(result)
-        self.assertEqual(rest.await_count, 4)
 
-    async def test_no_attempt_branches_is_not_integrated(self) -> None:
-        rest = integration_rest([], {})
+    async def test_trailer_from_different_ticket_is_not_integrated(self) -> None:
+        rest = commits_rest(
+            [
+                commit_with_message(
+                    "feature-coder: 001 T2 attempt 1\n\nFeature-Coder-Ticket: 001-T2"
+                ),
+            ]
+        )
         with patch.object(gitio, "_rest", rest):
             result = await gitio.ticket_integrated("spec/001", "001", "T1")
 
         self.assertFalse(result)
-        self.assertEqual(rest.await_count, 1)
 
-    async def test_empty_attempt_is_not_integrated_when_spec_is_unmerged(self) -> None:
-        branch = "ticket/001-T4-a1"
-        rest = comparison_rest(
-            [branch],
-            {
-                "main...spec/001": {"status": "ahead", "ahead_by": 2, "behind_by": 0},
-                f"main...{branch}": {"status": "identical", "ahead_by": 0, "behind_by": 0},
-                f"spec/001...{branch}": {"status": "behind", "ahead_by": 0, "behind_by": 2},
-            },
+    async def test_trailer_from_different_spec_is_not_integrated(self) -> None:
+        rest = commits_rest(
+            [
+                commit_with_message(
+                    "feature-coder: 002 T1 attempt 1\n\nFeature-Coder-Ticket: 002-T1"
+                ),
+            ]
         )
-
         with patch.object(gitio, "_rest", rest):
-            result = await gitio.ticket_integrated("spec/001", "001", "T4")
+            result = await gitio.ticket_integrated("spec/001", "001", "T1")
 
         self.assertFalse(result)
-        self.assertEqual(rest.await_count, 3)
 
-    async def test_real_integrated_attempt_counts_when_spec_is_unmerged(self) -> None:
-        branch = "ticket/001-T3-a1"
-        rest = comparison_rest(
-            [branch],
-            {
-                "main...spec/001": {"status": "ahead", "ahead_by": 2, "behind_by": 0},
-                f"main...{branch}": {"status": "behind", "ahead_by": 0, "behind_by": 7},
-                f"spec/001...{branch}": {"status": "behind", "ahead_by": 0, "behind_by": 9},
-            },
+    async def test_no_commits_on_spec_branch_is_not_integrated(self) -> None:
+        rest = commits_rest([])
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ticket_integrated("spec/001", "001", "T1")
+
+        self.assertFalse(result)
+
+    async def test_trailer_in_middle_of_commit_message_is_integrated(self) -> None:
+        """The trailer can appear anywhere in the commit message body."""
+        rest = commits_rest(
+            [
+                commit_with_message(
+                    "feature-coder: 001 T3 attempt 2\n\n"
+                    "Some description here.\n\n"
+                    "Idempotency-Key: feature-coder-write/001/T3/a2\n"
+                    "Feature-Coder-Ticket: 001-T3\n"
+                    "More text after."
+                ),
+            ]
         )
-
         with patch.object(gitio, "_rest", rest):
             result = await gitio.ticket_integrated("spec/001", "001", "T3")
 
         self.assertTrue(result)
-        self.assertEqual(rest.await_count, 4)
+
+    async def test_partial_trailer_match_is_not_integrated(self) -> None:
+        """'001-T1' should not match '001-T10' or '001-T1-extra'."""
+        rest = commits_rest(
+            [
+                commit_with_message(
+                    "feature-coder: 001 T10 attempt 1\n\nFeature-Coder-Ticket: 001-T10"
+                ),
+            ]
+        )
+        with patch.object(gitio, "_rest", rest):
+            result = await gitio.ticket_integrated("spec/001", "001", "T1")
+
+        self.assertFalse(result)
 
 
 class TestCoderPrompt(unittest.TestCase):

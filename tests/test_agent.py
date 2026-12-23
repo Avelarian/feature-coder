@@ -166,6 +166,36 @@ class TestCoderAgent(unittest.TestCase):
         hooks = agent_class.call_args.kwargs["hooks"]
         self.assertTrue(any(isinstance(hook, UsageMeterHook) for hook in hooks))
 
+    def test_structured_output_hook_added_when_output_model_provided(self) -> None:
+        from pydantic import BaseModel
+
+        class TestOutput(BaseModel):
+            report: str
+
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent(output_model=TestOutput)
+
+        hooks = agent_class.call_args.kwargs["hooks"]
+        hook_types = [type(h).__name__ for h in hooks]
+        self.assertTrue(
+            any("StructuredOutputHook" in name for name in hook_types),
+            f"Expected StructuredOutputHook in {hook_types}",
+        )
+
+    def test_no_structured_output_hook_by_default(self) -> None:
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent()
+
+        hooks = agent_class.call_args.kwargs["hooks"]
+        hook_types = [type(h).__name__ for h in hooks]
+        self.assertFalse(any("StructuredOutputHook" in name for name in hook_types))
+
     def test_diff_extractor_hook_added_when_provided(self) -> None:
         from feature_coder.sandbox_diff import SandboxDiffExtractor, SandboxDiffExtractorHook
 
@@ -216,6 +246,18 @@ class TestCoderAgent(unittest.TestCase):
     def test_unknown_project_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "unknown sandbox project"):
             build_coder_agent(project="other")
+
+    def test_make_structured_output_hook_returns_hook(self) -> None:
+        from pydantic import BaseModel
+
+        from feature_coder.agent_hooks import make_structured_output_hook
+
+        class TestOutput(BaseModel):
+            report: str
+
+        hook = make_structured_output_hook(TestOutput)
+        self.assertIsInstance(hook, agents.Hook)
+        self.assertIn("StructuredOutputHook", type(hook).__name__)
 
 
 if __name__ == "__main__":
