@@ -555,11 +555,6 @@ async def open_pr(head: str, base: str, title: str, update: SpecPrUpdate) -> str
     return _pr_url(response)
 
 
-class CoderFileChange(BaseModel):
-    path: str
-    content: str | None
-
-
 _AGENT_INFRA_ERROR_CODES = frozenset(
     {
         "capability_execution_failed",
@@ -575,7 +570,6 @@ _AGENT_INFRA_ERROR_CODES = frozenset(
 
 
 class CoderOutput(BaseModel):
-    changes: list[CoderFileChange]
     report: str
     questions: str = ""
     infrastructure_error: str = ""
@@ -723,11 +717,17 @@ async def run_agent_in_sandbox(
     *,
     usage_reporter: UsageReporter | None = None,
 ) -> AgentRunResult:
-    """Run the coder agent in a fresh MistralSandbox seeded with the branch."""
+    """Run the coder agent in a fresh MistralSandbox seeded with the branch.
+
+    The agent edits files in place. A post_agent_turn hook extracts the diff from
+    the sandbox via git status + file reads. File contents never pass through the
+    LLM's structured output.
+    """
     from mistralai import agents
 
     from .agent import CODER_MODEL, build_coder_agent, project_for_ticket
     from .agent_hooks import SessionTracker
+    from .sandbox_diff import SandboxDiffExtractor
 
     project = project_for_ticket(ticket)
     rust_setup = "rustup component add rustfmt clippy\n" if project == "backend" else ""
@@ -740,12 +740,14 @@ async def run_agent_in_sandbox(
     )
     reporter = usage_reporter or UsageReporter(CODER_MODEL)
     tracker = SessionTracker()
+    diff_extractor = SandboxDiffExtractor()
     agent = build_coder_agent(
         fix_mode=attempt > 1,
         setup_script=setup,
         project=project,
         usage_reporter=reporter.report,
         session_tracker=tracker,
+        diff_extractor=diff_extractor,
     )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
 
@@ -788,11 +790,28 @@ async def run_agent_in_sandbox(
                     cost_eur=cost_eur,
                     infrastructure_error=output.infrastructure_error.strip(),
                 )
+            if diff_extractor.error is not None:
+                return AgentRunResult(
+                    changes=(),
+                    report=output.report,
+                    questions=output.questions,
+                    cost_eur=cost_eur,
+                    infrastructure_error=diff_extractor.error,
+                )
+            changes = tuple(diff_extractor.changes)
+            if not changes and not output.questions.strip():
+                return AgentRunResult(
+                    changes=(),
+                    report=(
+                        f"{output.report}\n\n"
+                        "CODE FAILURE: agent produced no file changes and no questions. "
+                        "The ticket may be too large or the agent did not edit any files."
+                    ),
+                    questions="",
+                    cost_eur=cost_eur,
+                )
             return AgentRunResult(
-                changes=tuple(
-                    FileChange(path=change.path, content=change.content)
-                    for change in output.changes
-                ),
+                changes=changes,
                 report=output.report,
                 questions=output.questions,
                 cost_eur=cost_eur,
@@ -821,18 +840,17 @@ Scope (touch only these areas): {ticket.scope}
 Rules:
 - TDD: write a failing test first, then make it pass, then refactor.
 - Never modify protected paths: {", ".join(PROTECTED_PATHS)}.
-- Do not commit or push. The worker validates and writes your returned changes.
+- Do not commit or push. Edit files in place; the worker reads changes from the sandbox.
 - The sandbox has no Postgres. Run available formatting, linting, and database-free tests;
   CI judges the full required suite.
 - questions is only for spec ambiguities. For sandbox or tool infrastructure failures,
   use infrastructure_error instead of questions; never add questions.md to the changes.
 {fix_section}
 When done, answer with the CoderOutput JSON:
-changes = every created or modified file with its full UTF-8 content, and every
-  deleted file with null content; omit unchanged files.
 report = what you did and the test results,
 questions = spec ambiguity questions for the user, else "".
 infrastructure_error = sandbox or tool infrastructure failure details, else "".
+Do NOT paste file contents in your answer. The worker extracts changes from the sandbox.
 """
 
 

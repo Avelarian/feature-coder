@@ -166,6 +166,42 @@ class TestCoderAgent(unittest.TestCase):
         hooks = agent_class.call_args.kwargs["hooks"]
         self.assertTrue(any(isinstance(hook, UsageMeterHook) for hook in hooks))
 
+    def test_diff_extractor_hook_added_when_provided(self) -> None:
+        from feature_coder.sandbox_diff import SandboxDiffExtractor, SandboxDiffExtractorHook
+
+        ext = SandboxDiffExtractor()
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent(diff_extractor=ext)
+
+        hooks = agent_class.call_args.kwargs["hooks"]
+        self.assertTrue(any(isinstance(hook, SandboxDiffExtractorHook) for hook in hooks))
+
+    def test_no_diff_extractor_hook_by_default(self) -> None:
+        from feature_coder.sandbox_diff import SandboxDiffExtractorHook
+
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent()
+
+        hooks = agent_class.call_args.kwargs["hooks"]
+        self.assertFalse(any(isinstance(hook, SandboxDiffExtractorHook) for hook in hooks))
+
+    def test_instructions_say_edit_in_place(self) -> None:
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent()
+
+        instructions = agent_class.call_args.kwargs["instructions"]
+        self.assertIn("Edit files in place", instructions)
+        self.assertIn("Do not paste file contents", instructions)
+
     def test_unknown_model_fails_before_agent_construction(self) -> None:
         with (
             patch("feature_coder.agent.CODER_MODEL", "unknown-model"),
