@@ -19,6 +19,7 @@ from ..activities import (
     approve_and_merge_activity,
     check_github_token_activity,
     commit_sha,
+    create_issue_activity,
     ensure_branch_activity,
     fast_forward_activity,
     get_pr_base_branch_activity,
@@ -367,6 +368,27 @@ class FeatureCoderWorkflow:
             return result
 
         rating = decisions.danger_rating(standards, spec_review, verify)
+
+        error_findings = [
+            f
+            for f in list(standards.findings) + list(spec_review.findings)
+            if f.severity == "error"
+        ]
+        if error_findings:
+            ticket_body = _format_bug_ticket(
+                spec_id=spec_id,
+                pr_number=pr_number,
+                pr_url=result.pr_url,
+                standards=standards,
+                spec_review=spec_review,
+                rating=rating,
+            )
+            await self._call(
+                create_issue_activity,
+                f"[AI Review] Priority bugs from spec {spec_id} calibration (PR #{pr_number})",
+                ticket_body,
+                ["bug", "priority"],
+            )
 
         approver = await self._call(
             approve_and_merge_activity,
@@ -789,3 +811,39 @@ def _serialize_calibration(obj: Any) -> str:
     import json
 
     return json.dumps(dataclasses.asdict(obj))
+
+
+def _format_bug_ticket(
+    *,
+    spec_id: str,
+    pr_number: int,
+    pr_url: str,
+    standards: ReviewAxisResult,
+    spec_review: ReviewAxisResult,
+    rating: DangerRating,
+) -> str:
+    """Format error-severity findings as a priority bug ticket body."""
+    lines = [
+        f"Auto-generated from AI calibration review of PR #{pr_number} (spec {spec_id}).",
+        f"PR: {pr_url}",
+        f"Danger rating: {rating.level} — {rating.reasons}",
+        "",
+        "## Error-severity findings",
+        "",
+    ]
+    all_findings = list(standards.findings) + list(spec_review.findings)
+    for f in all_findings:
+        if f.severity == "error":
+            lines.append(f"### `{f.file}:{f.line}`")
+            lines.append(f"{f.message}")
+            lines.append("")
+    lines.extend(
+        [
+            "## Full review summaries",
+            "",
+            f"**Standards:** {standards.summary}",
+            "",
+            f"**Spec:** {spec_review.summary}",
+        ]
+    )
+    return "\n".join(lines)

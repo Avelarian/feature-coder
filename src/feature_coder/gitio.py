@@ -1166,3 +1166,28 @@ async def run_approver(
             )
         finally:
             await asyncio.shield(_cancel_agent_session(agent, tracker, result))
+
+
+async def create_issue(
+    title: str,
+    body: str,
+    labels: list[str] | None = None,
+) -> str:
+    """Create a GitHub issue. Returns the issue URL."""
+    payload: dict[str, Any] = {"title": title, "body": body}
+    if labels:
+        payload["labels"] = labels
+    response = await _rest(
+        "POST",
+        f"/repos/{TARGET_REPO}/issues",
+        json=payload,
+    )
+    data = response.json()
+    html_url = data.get("html_url", "")
+    if not html_url:
+        raise GitHubHardError(
+            "issue creation returned no html_url",
+            status_code=0,
+            body_excerpt="",
+        )
+    return str(html_url)
