@@ -251,6 +251,7 @@ async def write_file_changes(
     scope: str,
     idempotency_key: str,
     message: str,
+    ticket_trailer: str = "",
 ) -> str:
     """Validate and atomically commit file changes through the Git Data API."""
     validated = validate_file_changes(changes, scope)
@@ -325,11 +326,15 @@ async def write_file_changes(
             f"idempotency key {idempotency_key} was already used with different changes"
         )
 
+    commit_message = f"{message}\n\nIdempotency-Key: {idempotency_key}"
+    if ticket_trailer:
+        commit_message += f"\n{ticket_trailer}"
+
     new_commit = await _rest(
         "POST",
         f"/repos/{TARGET_REPO}/git/commits",
         json={
-            "message": f"{message}\n\nIdempotency-Key: {idempotency_key}",
+            "message": commit_message,
             "tree": new_tree_sha,
             "parents": [head_sha],
         },
@@ -488,36 +493,27 @@ async def check_runs(sha: str) -> list[CheckRun]:
 
 
 async def ticket_integrated(spec_branch: str, spec_id: str, ticket_id: str) -> bool:
-    """Return whether any ticket attempt head is contained in spec_branch."""
-    prefix = f"ticket/{spec_id}-{ticket_id}-a"
+    """Return whether a commit with the ticket trailer is reachable from spec_branch.
+
+    The worker adds a 'Feature-Coder-Ticket: <spec_id>-<ticket_id>' trailer to every
+    commit it writes. A ticket is done only if such a commit exists in the spec
+    branch's history. This is immune to stale branches pointing at the same commit
+    as the spec branch (the old compare-based check false-positived on those).
+    """
+    trailer = f"Feature-Coder-Ticket: {spec_id}-{ticket_id}"
     response = await _rest(
         "GET",
-        f"/repos/{TARGET_REPO}/branches",
-        params={"per_page": 100},
+        f"/repos/{TARGET_REPO}/commits",
+        params={"sha": spec_branch, "per_page": 100},
     )
-    candidates = [branch["name"] for branch in response.json() if branch["name"].startswith(prefix)]
-    if not candidates:
+    commits = response.json()
+    if not isinstance(commits, list):
         return False
-    spec_comparison = await _rest(
-        "GET",
-        f"/repos/{TARGET_REPO}/compare/{BASE_BRANCH}...{spec_branch}",
-    )
-    spec_in_base = spec_comparison.json().get("status") in ("behind", "identical")
-    for branch in sorted(candidates, reverse=True):
-        if not spec_in_base:
-            base_comparison = await _rest(
-                "GET",
-                f"/repos/{TARGET_REPO}/compare/{BASE_BRANCH}...{branch}",
-            )
-            base = base_comparison.json()
-            if base.get("status") == "identical" and base.get("ahead_by") == 0:
-                continue
-        comparison = await _rest(
-            "GET",
-            f"/repos/{TARGET_REPO}/compare/{spec_branch}...{branch}",
-        )
-        if comparison.json().get("status") in ("behind", "identical"):
-            return True
+    for commit in commits:
+        message = commit.get("commit", {}).get("message", "")
+        for line in message.splitlines():
+            if line.strip() == trailer:
+                return True
     return False
 
 
@@ -748,6 +744,7 @@ async def run_agent_in_sandbox(
         usage_reporter=reporter.report,
         session_tracker=tracker,
         diff_extractor=diff_extractor,
+        output_model=CoderOutput,
     )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
 
@@ -875,6 +872,7 @@ async def run_judge(
     agent = build_judge_agent(
         usage_reporter=reporter.report,
         session_tracker=tracker,
+        output_model=JudgeOutput,
     )
     diff = await get_diff(spec_branch, ticket_branch)
     prompt = build_judge_prompt(
@@ -962,11 +960,13 @@ async def run_review_axis(
         agent = build_standards_reviewer(
             usage_reporter=reporter.report,
             session_tracker=tracker,
+            output_model=ReviewOutput,
         )
     elif axis == "spec":
         agent = build_spec_reviewer(
             usage_reporter=reporter.report,
             session_tracker=tracker,
+            output_model=ReviewOutput,
         )
     else:
         raise ValueError(f"unknown axis: {axis}")
@@ -1136,6 +1136,7 @@ async def run_approver(
     agent = build_approver_agent(
         usage_reporter=reporter.report,
         session_tracker=tracker,
+        output_model=ApproverOutput,
     )
     if pr_number is not None:
         diff = await get_pr_diff(pr_number)
@@ -1235,6 +1236,7 @@ async def run_ticket_review(
     agent = build_ticket_reviewer(
         usage_reporter=reporter.report,
         session_tracker=tracker,
+        output_model=TicketReviewOutput,
     )
     prompt = build_ticket_review_prompt(
         spec_body=spec.body,

@@ -270,6 +270,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         scope: str,
         idempotency_key: str,
         message: str,
+        ticket_trailer: str = "",
     ) -> str:
         backend.calls.append(f"write_changes:{branch}:{idempotency_key}")
         backend.change_sets[branch] = changes

@@ -10,6 +10,7 @@ import os
 from collections.abc import Callable
 
 from mistralai import agents
+from pydantic import BaseModel
 
 from .agent_hooks import (
     SessionTracker,
@@ -17,6 +18,7 @@ from .agent_hooks import (
     ToolCallTracker,
     ToolLoggingHook,
     UsageMeterHook,
+    make_structured_output_hook,
 )
 from .costing import UsageSnapshot, price_for_model
 
@@ -122,6 +124,7 @@ def _build_review_agent(
     model: str,
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
+    output_model: type[BaseModel] | None = None,
 ) -> agents.Agent:
     price_for_model(model)
     tracker = session_tracker or SessionTracker()
@@ -129,19 +132,22 @@ def _build_review_agent(
     def _ignore(snapshot: UsageSnapshot) -> None:
         del snapshot
 
+    hooks: list[agents.Hook] = [
+        UsageMeterHook(
+            model=model,
+            reporter=usage_reporter or _ignore,
+        ),
+        SessionTrackerHook(tracker),
+        ToolLoggingHook(ToolCallTracker()),
+    ]
+    if output_model is not None:
+        hooks.append(make_structured_output_hook(output_model))
     return agents.Agent(
         model=model,
         name=name,
         instructions=instructions,
         max_iterations=5,
-        hooks=[
-            UsageMeterHook(
-                model=model,
-                reporter=usage_reporter or _ignore,
-            ),
-            SessionTrackerHook(tracker),
-            ToolLoggingHook(ToolCallTracker()),
-        ],
+        hooks=hooks,
     )
 
 
@@ -149,6 +155,7 @@ def build_judge_agent(
     *,
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
+    output_model: type[BaseModel] | None = None,
 ) -> agents.Agent:
     return _build_review_agent(
         name="feature-coder-judge",
@@ -156,6 +163,7 @@ def build_judge_agent(
         model=JUDGE_MODEL,
         usage_reporter=usage_reporter,
         session_tracker=session_tracker,
+        output_model=output_model,
     )
 
 
@@ -163,6 +171,7 @@ def build_standards_reviewer(
     *,
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
+    output_model: type[BaseModel] | None = None,
 ) -> agents.Agent:
     return _build_review_agent(
         name="feature-coder-standards-reviewer",
@@ -170,6 +179,7 @@ def build_standards_reviewer(
         model=REVIEW_MODEL,
         usage_reporter=usage_reporter,
         session_tracker=session_tracker,
+        output_model=output_model,
     )
 
 
@@ -177,6 +187,7 @@ def build_spec_reviewer(
     *,
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
+    output_model: type[BaseModel] | None = None,
 ) -> agents.Agent:
     return _build_review_agent(
         name="feature-coder-spec-reviewer",
@@ -184,6 +195,7 @@ def build_spec_reviewer(
         model=REVIEW_MODEL,
         usage_reporter=usage_reporter,
         session_tracker=session_tracker,
+        output_model=output_model,
     )
 
 
@@ -191,6 +203,7 @@ def build_approver_agent(
     *,
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
+    output_model: type[BaseModel] | None = None,
 ) -> agents.Agent:
     return _build_review_agent(
         name="feature-coder-approver",
@@ -198,6 +211,7 @@ def build_approver_agent(
         model=APPROVER_MODEL,
         usage_reporter=usage_reporter,
         session_tracker=session_tracker,
+        output_model=output_model,
     )
 
 
@@ -205,6 +219,7 @@ def build_ticket_reviewer(
     *,
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
+    output_model: type[BaseModel] | None = None,
 ) -> agents.Agent:
     return _build_review_agent(
         name="feature-coder-ticket-reviewer",
@@ -212,6 +227,7 @@ def build_ticket_reviewer(
         model=REVIEW_MODEL,
         usage_reporter=usage_reporter,
         session_tracker=session_tracker,
+        output_model=output_model,
     )
 
 

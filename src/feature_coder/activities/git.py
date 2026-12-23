@@ -51,6 +51,7 @@ async def write_file_changes_activity(
     scope: str,
     idempotency_key: str,
     message: str,
+    ticket_trailer: str = "",
 ) -> str:
     from .. import gitio
 
@@ -60,6 +61,7 @@ async def write_file_changes_activity(
         scope=scope,
         idempotency_key=idempotency_key,
         message=message,
+        ticket_trailer=ticket_trailer,
     )
 
 

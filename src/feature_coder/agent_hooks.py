@@ -3,15 +3,31 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from mistralai import agents
 from mistralai.agents import hook as agent_hook
-from pydantic import PrivateAttr
+from pydantic import BaseModel, PrivateAttr
 
 from .costing import UsageSnapshot, price_for_model
 
 logger = logging.getLogger(__name__)
+
+
+def make_structured_output_hook(output_model: type[BaseModel]) -> agents.Hook:
+    """Create a StructuredOutputHook for the given Pydantic model.
+
+    Uses a runtime type parameter, so the return type is cast to agents.Hook.
+    The hook validates the agent's final response against the model and asks
+    the model to repair invalid output (up to max_retries times). On limit,
+    the turn is rejected with capability_execution_failed.
+    """
+    hook: Any = agents.pattern.hook.StructuredOutputHook[output_model](  # type: ignore[valid-type]
+        max_retries=2,
+        on_limit="reject",
+        schema_in_prompt=False,
+    )
+    return cast(agents.Hook, hook)
 
 
 class UsageMeterHook(agents.Hook):

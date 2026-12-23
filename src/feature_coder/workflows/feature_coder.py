@@ -571,6 +571,7 @@ class FeatureCoderWorkflow:
                 ticket.scope,
                 f"feature-coder-write/{spec.spec_id}/{ticket.id}/a{attempt}",
                 f"feature-coder: {spec.spec_id} {ticket.id} attempt {attempt}",
+                f"Feature-Coder-Ticket: {spec.spec_id}-{ticket.id}",
             )
             check = await self._poll_ci(written_sha, decisions.required_checks(ticket))
             protected_ok = await self._call(protected_check, spec_branch, written_sha)
