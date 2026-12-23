@@ -346,8 +346,9 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         base_branch: str,
         max_lines: int = 5000,
         max_files: int = 50,
+        pr_number: int | None = None,
     ) -> VerifyResult:
-        backend.calls.append(f"verify_static:{spec_branch}")
+        backend.calls.append(f"verify_static:{spec_branch}:pr={pr_number}")
         return VerifyResult(
             static_ok=backend.verify_static_ok,
             static_log="" if backend.verify_static_ok else "static check failed",
@@ -369,8 +370,9 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         spec_branch: str,
         verify_log: str,
         spent_before_eur: float = 0.0,
+        pr_number: int | None = None,
     ) -> ReviewAxisResult:
-        backend.calls.append(f"review_axis:{axis}")
+        backend.calls.append(f"review_axis:{axis}:pr={pr_number}")
         return ReviewAxisResult(
             axis=axis,
             findings=(),
@@ -398,8 +400,11 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         auto_merge: bool,
         spent_before_eur: float = 0.0,
         read_only: bool = False,
+        pr_number: int | None = None,
     ) -> ApproverResult:
-        backend.calls.append(f"approver:auto_merge={auto_merge}:read_only={read_only}")
+        backend.calls.append(
+            f"approver:auto_merge={auto_merge}:read_only={read_only}:pr={pr_number}"
+        )
         approved = backend.approver_approved
         merged = (
             approved
@@ -935,7 +940,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "verify_failed")
         self.assertEqual(result.pr_url, "")
         self.assertIn("verify.md", backend.written)
-        self.assertIn("verify_static:spec/001", backend.calls)
+        self.assertIn("verify_static:spec/001:pr=None", backend.calls)
         self.assertNotIn("open_pr:spec/001", " ".join(backend.calls))
 
     async def test_verify_ci_failure_blocks_pr(self) -> None:
@@ -962,7 +967,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
             backend, "wf-verify-skip", signal_after_start=lambda h: h.signal("tickets_approved")
         )
         self.assertEqual(result.status, "blocked")
-        self.assertNotIn("verify_static:spec/001", backend.calls)
+        self.assertFalse(any(c.startswith("verify_static:") for c in backend.calls))
 
     async def test_review_comment_posted_on_completed_pr(self) -> None:
         backend = FakeBackend()
@@ -970,8 +975,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
             backend, "wf-review", signal_after_start=lambda h: h.signal("tickets_approved")
         )
         self.assertEqual(result.status, "completed")
-        self.assertIn("review_axis:standards", backend.calls)
-        self.assertIn("review_axis:spec", backend.calls)
+        self.assertTrue(any(c.startswith("review_axis:standards") for c in backend.calls))
+        self.assertTrue(any(c.startswith("review_axis:spec") for c in backend.calls))
         comment_calls = [c for c in backend.calls if c.startswith("post_comment:")]
         self.assertEqual(len(comment_calls), 1)
 
@@ -981,8 +986,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
             backend, "wf-review-skip", signal_after_start=lambda h: h.signal("tickets_approved")
         )
         self.assertEqual(result.status, "verify_failed")
-        self.assertNotIn("review_axis:standards", backend.calls)
-        self.assertNotIn("review_axis:spec", backend.calls)
+        self.assertFalse(any(c.startswith("review_axis:") for c in backend.calls))
 
     async def test_approver_runs_after_review(self) -> None:
         backend = FakeBackend()
@@ -1024,8 +1028,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("pull/9", result.pr_url)
         self.assertIn("get_pr_head:9", backend.calls)
         self.assertIn("get_pr_base:9", backend.calls)
-        self.assertIn("review_axis:standards", backend.calls)
-        self.assertIn("review_axis:spec", backend.calls)
+        self.assertTrue(any(c.startswith("review_axis:standards") for c in backend.calls))
+        self.assertTrue(any(c.startswith("review_axis:spec") for c in backend.calls))
         approver_calls = [c for c in backend.calls if c.startswith("approver:")]
         self.assertEqual(len(approver_calls), 1)
         self.assertIn("read_only=True", approver_calls[0])

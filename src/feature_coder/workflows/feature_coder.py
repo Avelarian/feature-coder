@@ -323,6 +323,7 @@ class FeatureCoderWorkflow:
             base_branch,
             self._max_diff_lines,
             self._max_diff_files,
+            pr_number,
         )
 
         verify_log = (
@@ -338,6 +339,7 @@ class FeatureCoderWorkflow:
             head_branch,
             verify_log,
             spent,
+            pr_number,
         )
         spent += standards.cost_eur
         if decisions.is_capped(spent, cap_eur):
@@ -355,6 +357,7 @@ class FeatureCoderWorkflow:
             head_branch,
             verify_log,
             spent,
+            pr_number,
         )
         spent += spec_review.cost_eur
         if decisions.is_capped(spent, cap_eur):
@@ -381,6 +384,7 @@ class FeatureCoderWorkflow:
             False,
             spent,
             True,
+            pr_number,
         )
         spent += approver.cost_eur
 
