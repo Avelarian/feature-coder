@@ -91,6 +91,17 @@ async def post_pr_comment_activity(pr_url: str, body: str) -> None:
     await gitio.post_pr_comment(pr_url, body)
 
 
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=2))
+async def create_issue_activity(
+    title: str,
+    body: str,
+    labels: list[str] | None = None,
+) -> str:
+    from .. import gitio
+
+    return await gitio.create_issue(title, body, labels)
+
+
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=10))
 async def approve_and_merge_activity(
     spec: Spec,

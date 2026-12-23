@@ -16,6 +16,7 @@ from .git import (
 )
 from .review import (
     approve_and_merge_activity,
+    create_issue_activity,
     judge_ticket,
     post_pr_comment_activity,
     review_axis,
@@ -27,6 +28,7 @@ __all__ = [
     "approve_and_merge_activity",
     "check_github_token_activity",
     "commit_sha",
+    "create_issue_activity",
     "draft_tickets",
     "ensure_branch_activity",
     "fast_forward_activity",

@@ -25,6 +25,7 @@ from feature_coder.models import (
     ApproverResult,
     CheckRun,
     FileChange,
+    Finding,
     IntegrationDiverged,
     JudgeResult,
     PreparedBranch,
@@ -135,6 +136,7 @@ class FakeBackend:
         judge_plan: list[bool] | None = None,
         verify_static_ok: bool = True,
         approver_approved: bool = True,
+        review_error_findings: bool = False,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
@@ -151,6 +153,7 @@ class FakeBackend:
         self.judge_plan = list(judge_plan or [])
         self.verify_static_ok = verify_static_ok
         self.approver_approved = approver_approved
+        self.review_error_findings = review_error_findings
         self.prs: dict[str, str] = {}
         self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
@@ -373,16 +376,35 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         pr_number: int | None = None,
     ) -> ReviewAxisResult:
         backend.calls.append(f"review_axis:{axis}:pr={pr_number}")
+        findings: tuple[Finding, ...] = ()
+        if backend.review_error_findings and axis == "standards":
+            findings = (
+                Finding(
+                    severity="error",
+                    file="src/auth.rs",
+                    line=42,
+                    message="SQL injection vulnerability in login query",
+                ),
+            )
         return ReviewAxisResult(
             axis=axis,
-            findings=(),
-            summary=f"{axis} review: no findings",
+            findings=findings,
+            summary=f"{axis} review: {'1 error found' if findings else 'no findings'}",
             cost_eur=0.0,
         )
 
     @act
     async def post_pr_comment_activity(pr_url: str, body: str) -> None:
         backend.calls.append(f"post_comment:{pr_url}")
+
+    @act
+    async def create_issue_activity(
+        title: str,
+        body: str,
+        labels: list[str] | None = None,
+    ) -> str:
+        backend.calls.append(f"create_issue:{title}:labels={labels}")
+        return "https://github.com/x/y/issues/42"
 
     @act
     async def approve_and_merge_activity(
@@ -474,6 +496,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         read_text_activity,
         review_axis,
         post_pr_comment_activity,
+        create_issue_activity,
         approve_and_merge_activity,
         get_pr_head_branch_activity,
         get_pr_base_branch_activity,
@@ -1067,6 +1090,31 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         ticket_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
         self.assertEqual(len(ticket_calls), 0)
         self.assertEqual(len(result.tickets), 0)
+
+    async def test_calibration_creates_bug_ticket_on_error_findings(self) -> None:
+        backend = FakeBackend(review_error_findings=True)
+        result = await self._run_workflow(
+            backend,
+            "wf-calibration-bug-ticket",
+            calibration_pr=9,
+        )
+        self.assertEqual(result.status, "calibrating")
+        issue_calls = [c for c in backend.calls if c.startswith("create_issue:")]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertIn("Priority bugs", issue_calls[0])
+        self.assertIn("bug", issue_calls[0])
+        self.assertIn("priority", issue_calls[0])
+
+    async def test_calibration_no_bug_ticket_without_errors(self) -> None:
+        backend = FakeBackend(review_error_findings=False)
+        result = await self._run_workflow(
+            backend,
+            "wf-calibration-no-bug",
+            calibration_pr=9,
+        )
+        self.assertEqual(result.status, "calibrating")
+        issue_calls = [c for c in backend.calls if c.startswith("create_issue:")]
+        self.assertEqual(len(issue_calls), 0)
 
     async def test_blocked_run_updates_existing_pr_without_creating_one(self) -> None:
         backend = FakeBackend(check_plan=["red"])
