@@ -133,7 +133,7 @@ class FeatureCoderWorkflow:
         spec_branch = f"spec/{spec_id}"
         await self._call(ensure_branch_activity, BASE_BRANCH, spec_branch)
 
-        tickets_md = await self._call(read_tickets, spec.spec_id, spec_branch)
+        tickets_md = await self._call(read_tickets, spec.spec_id, BASE_BRANCH)
 
         if auto_approve_tickets:
             ticket_review = await self._call(
