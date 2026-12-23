@@ -16,6 +16,7 @@ from .agent_hooks import (
 )
 from .costing import UsageSnapshot, price_for_model
 from .models import Ticket
+from .sandbox_diff import SandboxDiffExtractor, SandboxDiffExtractorHook
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "60"))
@@ -45,14 +46,15 @@ BASE_INSTRUCTIONS = """You are the coder agent of the feature-coder chain.
 You work in a throwaway MistralSandbox with a fresh public clone of the target repo.
 Implement exactly one ticket, test-driven, inside its declared scope.
 Do not commit or push. Never touch protected paths or the default branch.
-Return complete file changes, a report, spec questions, and infrastructure errors in the
-required JSON output.
+Edit files in place using your file tools. Do not paste file contents in your answer;
+the worker reads changes directly from the sandbox. Return a report, spec questions,
+and infrastructure errors in the required JSON output.
 """
 
 FIX_MODE_INSTRUCTIONS = """
 A previous attempt failed the slice checks (cargo fmt/clippy/test or protected
 paths). Read the failure report in the prompt, fix the root cause with a failing
-test first, and return the complete updated file changes.
+test first, and edit the files in place.
 """
 
 
@@ -80,6 +82,7 @@ def build_coder_agent(
     project: str = "backend",
     usage_reporter: Callable[[UsageSnapshot], None] | None = None,
     session_tracker: SessionTracker | None = None,
+    diff_extractor: SandboxDiffExtractor | None = None,
 ) -> agents.Agent:
     price_for_model(CODER_MODEL)
     tracker = session_tracker or SessionTracker()
@@ -91,18 +94,21 @@ def build_coder_agent(
         setup_script_timeout_seconds=SANDBOX_SETUP_TIMEOUT_SECONDS,
         header_bindings=(),
     )
+    hooks: list[agents.Hook] = [
+        UsageMeterHook(
+            model=CODER_MODEL,
+            reporter=usage_reporter or _ignore_usage,
+        ),
+        SessionTrackerHook(tracker),
+        ToolLoggingHook(ToolCallTracker()),
+    ]
+    if diff_extractor is not None:
+        hooks.append(SandboxDiffExtractorHook(diff_extractor))
     return agents.Agent(
         model=CODER_MODEL,
         name="feature-coder-ticket",
         instructions=instructions,
         max_iterations=CODER_MAX_TURNS,
         environment=sandbox,
-        hooks=[
-            UsageMeterHook(
-                model=CODER_MODEL,
-                reporter=usage_reporter or _ignore_usage,
-            ),
-            SessionTrackerHook(tracker),
-            ToolLoggingHook(ToolCallTracker()),
-        ],
+        hooks=hooks,
     )

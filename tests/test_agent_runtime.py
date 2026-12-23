@@ -8,8 +8,9 @@ from mistralai import agents
 from feature_coder import gitio
 from feature_coder.costing import UsageReporter, UsageSnapshot
 from feature_coder.errors import InfraError
-from feature_coder.gitio import CoderFileChange, CoderOutput
+from feature_coder.gitio import CoderOutput
 from feature_coder.models import AgentRunResult, FileChange, Spec, Ticket
+from feature_coder.sandbox_diff import SandboxDiffExtractor
 
 SPEC = Spec(spec_id="001", title="Family bank", status="draft", body="Spec body")
 TICKET = Ticket(
@@ -33,16 +34,34 @@ def make_agent(output: Any) -> tuple[MagicMock, MagicMock]:
     return agent, session
 
 
+def make_extractor(
+    changes: list[FileChange] | None = None,
+    error: str | None = None,
+) -> SandboxDiffExtractor:
+    ext = SandboxDiffExtractor()
+    if error is not None:
+        ext.record_error(error)
+    else:
+        ext.record(changes or [])
+    return ext
+
+
 async def call_runtime(
     agent: MagicMock,
     ticket: Ticket = TICKET,
     attempt: int = 1,
     idempotency_generation: int = 0,
     usage_reporter: UsageReporter | None = None,
+    extractor: SandboxDiffExtractor | None = None,
 ) -> tuple[AgentRunResult, MagicMock]:
+    ext = extractor or make_extractor()
     with (
         patch("feature_coder.agent.build_coder_agent", return_value=agent) as builder,
         patch("feature_coder.gitio._agent_model_key"),
+        patch(
+            "feature_coder.sandbox_diff.SandboxDiffExtractor",
+            return_value=ext,
+        ),
         patch(
             "feature_coder.gitio._final_session_status",
             new_callable=AsyncMock,
@@ -63,18 +82,17 @@ async def call_runtime(
 
 
 class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
-    async def test_structured_changes_are_returned_without_a_commit_sha(self) -> None:
-        output = CoderOutput(
-            changes=[
-                CoderFileChange(path="backend/src/main.rs", content="fn main() {}\n"),
-                CoderFileChange(path="backend/src/old.rs", content=None),
-            ],
-            report="implemented",
-            questions="Need clarification?",
-        )
+    async def test_sandbox_changes_are_returned_without_a_commit_sha(self) -> None:
+        output = CoderOutput(report="implemented", questions="Need clarification?")
         agent, session = make_agent(output)
+        ext = make_extractor(
+            changes=[
+                FileChange(path="backend/src/main.rs", content="fn main() {}\n"),
+                FileChange(path="backend/src/old.rs", content=None),
+            ]
+        )
 
-        result, builder = await call_runtime(agent)
+        result, builder = await call_runtime(agent, extractor=ext)
 
         self.assertEqual(
             result.changes,
@@ -97,6 +115,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         builder_kwargs = builder.call_args.kwargs
         self.assertEqual(builder_kwargs["project"], "backend")
         self.assertFalse(builder_kwargs["fix_mode"])
+        self.assertIsNotNone(builder_kwargs.get("diff_extractor"))
         setup = builder_kwargs["setup_script"]
         self.assertIn("git clone --depth 1 --branch ticket/001-T4-a1", setup)
         self.assertIn("https://github.com/Avelarian/fambank.git", setup)
@@ -105,18 +124,18 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
 
         prompt = agent.run.await_args.args[0]
         self.assertIn("Do not commit or push", prompt)
-        self.assertIn("full UTF-8 content", prompt)
-        self.assertIn("null", prompt)
+        self.assertIn("Edit files in place", prompt)
         self.assertIn("no Postgres", prompt)
         self.assertIn("CI judges", prompt)
         self.assertIn("infrastructure_error", prompt)
         self.assertIn("questions is only for spec ambiguities", prompt)
         self.assertIn("Done when: Authenticated callers receive 201.", prompt)
+        self.assertNotIn("full UTF-8 content", prompt)
         agent.session.assert_called_once_with("session-1")
         session.cancel.assert_awaited_once_with()
 
     async def test_hook_usage_determines_result_cost(self) -> None:
-        output = CoderOutput(changes=[], report="implemented")
+        output = CoderOutput(report="implemented")
         agent, _ = make_agent(output)
         reporter = UsageReporter("mistral-large-4-0", spent_before_eur=0.25)
 
@@ -139,7 +158,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(result.cost_eur, 1.3804)
 
     async def test_zero_hook_usage_after_llm_calls_fails_the_run(self) -> None:
-        output = CoderOutput(changes=[], report="implemented")
+        output = CoderOutput(report="implemented")
         agent, session = make_agent(output)
         reporter = UsageReporter("mistral-large-4-0")
 
@@ -162,7 +181,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             scope="frontend/src/**",
             checks=("backend", "frontend"),
         )
-        agent, _ = make_agent(CoderOutput(changes=[], report="fixed"))
+        agent, _ = make_agent(CoderOutput(report="fixed"))
 
         _, builder = await call_runtime(agent, ticket=ticket, attempt=2)
 
@@ -219,19 +238,19 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         session.cancel.assert_awaited_once_with()
 
     async def test_cleanup_failure_does_not_mask_result_or_log_content(self) -> None:
-        output = CoderOutput(changes=[], report="implemented")
+        output = CoderOutput(report="implemented")
         agent, session = make_agent(output)
         session.cancel = AsyncMock(side_effect=RuntimeError("sensitive-cleanup-error"))
+        ext = make_extractor(changes=[FileChange(path="a.rs", content="x")])
 
         with self.assertLogs("feature_coder.gitio", level="WARNING") as logs:
-            result, _ = await call_runtime(agent)
+            result, _ = await call_runtime(agent, extractor=ext)
 
         self.assertEqual(result.report, "implemented")
         self.assertNotIn("sensitive-cleanup-error", "\n".join(logs.output))
 
     async def test_agent_reported_infrastructure_error_returns_cost_and_cancels(self) -> None:
         output = CoderOutput(
-            changes=[CoderFileChange(path="src/ignored.rs", content="must not be written")],
             report="blocked by sandbox",
             questions="This must not become a spec question",
             infrastructure_error="file_system helper invalid syntax",
@@ -258,6 +277,41 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.questions, "")
         self.assertEqual(result.changes, ())
         self.assertAlmostEqual(result.cost_eur, 0.595)
+        session.cancel.assert_awaited_once_with()
+
+    async def test_extraction_error_is_infrastructure_error(self) -> None:
+        output = CoderOutput(report="implemented")
+        agent, session = make_agent(output)
+        ext = make_extractor(error="sandbox diff extraction failed: git status exited 1")
+
+        result, _ = await call_runtime(agent, extractor=ext)
+
+        self.assertIn("sandbox diff extraction failed", result.infrastructure_error)
+        self.assertEqual(result.changes, ())
+        session.cancel.assert_awaited_once_with()
+
+    async def test_empty_diff_no_questions_is_code_failure(self) -> None:
+        output = CoderOutput(report="did nothing")
+        agent, session = make_agent(output)
+        ext = make_extractor(changes=[])
+
+        result, _ = await call_runtime(agent, extractor=ext)
+
+        self.assertEqual(result.changes, ())
+        self.assertIn("CODE FAILURE", result.report)
+        self.assertIn("no file changes", result.report)
+        session.cancel.assert_awaited_once_with()
+
+    async def test_empty_diff_with_questions_returns_questions(self) -> None:
+        output = CoderOutput(report="need info", questions="What should the API return?")
+        agent, session = make_agent(output)
+        ext = make_extractor(changes=[])
+
+        result, _ = await call_runtime(agent, extractor=ext)
+
+        self.assertEqual(result.changes, ())
+        self.assertEqual(result.questions, "What should the API return?")
+        self.assertNotIn("CODE FAILURE", result.report)
         session.cancel.assert_awaited_once_with()
 
     async def test_failed_tool_unavailable_is_infra_even_when_not_retryable(self) -> None:
@@ -305,7 +359,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         session.cancel.assert_awaited_once_with()
 
     async def test_completed_failure_generation_is_in_idempotency_key(self) -> None:
-        agent, _ = make_agent(CoderOutput(changes=[], report="done"))
+        agent, _ = make_agent(CoderOutput(report="done"))
 
         await call_runtime(agent, attempt=3, idempotency_generation=2)
 
@@ -315,7 +369,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_retry_uses_the_same_idempotency_key(self) -> None:
-        agent, session = make_agent(CoderOutput(changes=[], report="done"))
+        agent, session = make_agent(CoderOutput(report="done"))
 
         await call_runtime(agent, attempt=3)
         await call_runtime(agent, attempt=3)
