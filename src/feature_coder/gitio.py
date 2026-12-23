@@ -612,6 +612,46 @@ async def get_diff(base: str, head: str) -> str:
     return response.text
 
 
+async def get_pr_diff(pr_number: int) -> str:
+    """Unified diff of a PR via the GitHub pulls API.
+
+    Works for both open and merged PRs — unlike branch comparison,
+    which returns empty for merged PRs where head and base point
+    to the same commit.
+    """
+    response = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/pulls/{pr_number}",
+        headers={"Accept": "application/vnd.github.diff"},
+    )
+    return response.text
+
+
+async def get_pr_diff_stats(pr_number: int) -> DiffStats:
+    """Per-file diff stats of a PR via the GitHub pulls files API."""
+    response = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/pulls/{pr_number}/files",
+        params={"per_page": 100},
+    )
+    raw_files = response.json()
+    files = tuple(
+        DiffFileInfo(
+            filename=str(f.get("filename", "")),
+            status=str(f.get("status", "modified")),
+            additions=int(f.get("additions", 0)),
+            deletions=int(f.get("deletions", 0)),
+            patch=str(f.get("patch", "") or ""),
+        )
+        for f in raw_files
+    )
+    return DiffStats(
+        files=files,
+        total_additions=sum(f.additions for f in files),
+        total_deletions=sum(f.deletions for f in files),
+    )
+
+
 async def get_diff_stats(base: str, head: str) -> DiffStats:
     """Per-file diff stats between two branches via the GitHub compare API."""
     response = await _rest("GET", f"/repos/{TARGET_REPO}/compare/{base}...{head}")
@@ -878,6 +918,7 @@ async def run_review_axis(
     spec_branch: str,
     verify_log: str,
     usage_reporter: UsageReporter | None = None,
+    pr_number: int | None = None,
 ) -> ReviewAxisResult:
     """Run one spec-level review axis. Single LLM call, no sandbox."""
     from mistralai import agents
@@ -903,9 +944,12 @@ async def run_review_axis(
             session_tracker=tracker,
         )
     else:
-        raise ValueError(f"unknown review axis: {axis}")
+        raise ValueError(f"unknown axis: {axis}")
 
-    diff = await get_diff(BASE_BRANCH, spec_branch)
+    if pr_number is not None:
+        diff = await get_pr_diff(pr_number)
+    else:
+        diff = await get_diff(BASE_BRANCH, spec_branch)
     prompt = build_review_prompt(
         spec_body=spec.body,
         tickets_md=tickets_md,
@@ -1054,6 +1098,7 @@ async def run_approver(
     ci_state: str,
     auto_merge: bool,
     usage_reporter: UsageReporter | None = None,
+    pr_number: int | None = None,
 ) -> ApproverResult:
     """Run the AI approver. Single LLM call, no sandbox."""
     from mistralai import agents
@@ -1067,7 +1112,10 @@ async def run_approver(
         usage_reporter=reporter.report,
         session_tracker=tracker,
     )
-    diff = await get_diff(BASE_BRANCH, spec_branch)
+    if pr_number is not None:
+        diff = await get_pr_diff(pr_number)
+    else:
+        diff = await get_diff(BASE_BRANCH, spec_branch)
     prompt = build_approver_prompt(
         spec_body=spec.body,
         tickets_md=tickets_md,

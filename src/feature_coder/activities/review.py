@@ -54,6 +54,7 @@ async def review_axis(
     spec_branch: str,
     verify_log: str,
     spent_before_eur: float = 0.0,
+    pr_number: int | None = None,
 ) -> ReviewAxisResult:
     from .. import gitio
     from ..costing import UsageReporter
@@ -79,6 +80,7 @@ async def review_axis(
         spec_branch=spec_branch,
         verify_log=verify_log,
         usage_reporter=reporter,
+        pr_number=pr_number,
     )
 
 
@@ -105,6 +107,7 @@ async def approve_and_merge_activity(
     auto_merge: bool,
     spent_before_eur: float = 0.0,
     read_only: bool = False,
+    pr_number: int | None = None,
 ) -> ApproverResult:
     from .. import gitio
     from ..costing import UsageReporter
@@ -135,6 +138,7 @@ async def approve_and_merge_activity(
         ci_state=ci_state,
         auto_merge=auto_merge,
         usage_reporter=reporter,
+        pr_number=pr_number,
     )
 
     if read_only:
