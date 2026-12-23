@@ -33,6 +33,7 @@ from ..activities import (
     read_text_activity,
     read_tickets,
     review_axis,
+    review_tickets_activity,
     run_ticket,
     ticket_integrated,
     verify_static,
@@ -114,6 +115,7 @@ class FeatureCoderWorkflow:
         max_diff_files: int = decisions.DEFAULT_MAX_DIFF_FILES,
         auto_merge: bool = False,
         calibration_pr: int | None = None,
+        auto_approve_tickets: bool = True,
     ) -> SpecRunResult:
         decisions.validate_max_tickets(max_tickets)
         decisions.validate_ci_timeout_seconds(ci_timeout_seconds)
@@ -132,7 +134,28 @@ class FeatureCoderWorkflow:
         await self._call(ensure_branch_activity, BASE_BRANCH, spec_branch)
 
         tickets_md = await self._call(read_tickets, spec.spec_id, spec_branch)
-        await workflows.workflow.wait_condition(lambda: self._tickets_approved)
+
+        if auto_approve_tickets:
+            ticket_review = await self._call(
+                review_tickets_activity,
+                spec,
+                tickets_md,
+                0.0,
+            )
+            if not ticket_review.approved:
+                await self._call(
+                    write_spec_file,
+                    spec.spec_id,
+                    spec_branch,
+                    "ticket_review.md",
+                    f"# Ticket Review: REJECTED\n\n{ticket_review.feedback}",
+                )
+                result.status = "tickets_rejected"
+                self._status = result.status
+                self._ticket_deadline = None
+                return result
+        else:
+            await workflows.workflow.wait_condition(lambda: self._tickets_approved)
 
         tickets = parsing.parse_tickets(tickets_md)
         decisions.validate_no_cycles(tickets)
@@ -593,9 +616,24 @@ class FeatureCoderWorkflow:
                     "questions.md",
                     run.questions,
                 )
-                await workflows.workflow.wait_condition(lambda: self._answers is not None)
-                fix_report += f"\nHuman answers:\n{self._answers}"
-                self._answers = None
+                self._ticket_deadline = None
+                return TicketOutcome(
+                    status="questions_raised",
+                    cost=cost_state["eur"],
+                    ticket_result=TicketResult(
+                        ticket_id=ticket.id,
+                        status="questions_raised",
+                        attempts=attempts,
+                        commit_sha=written_sha,
+                        report=self._report(
+                            "Agent raised spec questions. Workflow ended. "
+                            f"Answer specs/{spec.spec_id}/questions.md and re-run.",
+                            run.report,
+                            run.questions,
+                        ),
+                        cost_eur=cost_state["eur"],
+                    ),
+                )
             action = decisions.next_action(ok, attempts)
             if action == "next":
                 divergence = await self._call(

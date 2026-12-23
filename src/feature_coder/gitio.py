@@ -43,6 +43,7 @@ from .models import (
     Spec,
     SpecPrUpdate,
     Ticket,
+    TicketReviewResult,
 )
 from .pr_body import render_pr_body
 
@@ -600,6 +601,11 @@ class ReviewOutput(BaseModel):
 class ApproverOutput(BaseModel):
     approved: bool
     comments: str
+
+
+class TicketReviewOutput(BaseModel):
+    approved: bool
+    feedback: str
 
 
 async def get_diff(base: str, head: str) -> str:
@@ -1191,3 +1197,62 @@ async def create_issue(
             body_excerpt="",
         )
     return str(html_url)
+
+
+async def run_ticket_review(
+    *,
+    spec: Spec,
+    tickets_md: str,
+    usage_reporter: UsageReporter | None = None,
+) -> TicketReviewResult:
+    """Run the AI ticket reviewer. Single LLM call, no sandbox."""
+    from mistralai import agents
+
+    from .agent_hooks import SessionTracker
+    from .review import REVIEW_MODEL, build_ticket_review_prompt, build_ticket_reviewer
+
+    reporter = usage_reporter or UsageReporter(REVIEW_MODEL)
+    tracker = SessionTracker()
+    agent = build_ticket_reviewer(
+        usage_reporter=reporter.report,
+        session_tracker=tracker,
+    )
+    prompt = build_ticket_review_prompt(
+        spec_body=spec.body,
+        tickets_md=tickets_md,
+    )
+
+    idempotency_key = f"feature-coder-ticket-review/{spec.spec_id}"
+    result: Any = None
+    with _agent_model_key():
+        try:
+            result = await agent.run(
+                prompt,
+                output_type=TicketReviewOutput,
+                on_event=tracker.on_event,
+                idempotency_key=idempotency_key,
+            )
+            if isinstance(result, (agents.Busy, agents.Running)):
+                raise InfraError("infra: ticket review turn is still running")
+            reporter.validate()
+            cost_eur = reporter.snapshot().cost_eur
+            if isinstance(result, agents.Failed):
+                error = result.error
+                message = f"ticket review turn failed: {error.message}"
+                if error.retryable or error.code in _AGENT_INFRA_ERROR_CODES:
+                    return TicketReviewResult(
+                        approved=False,
+                        feedback=message,
+                        cost_eur=cost_eur,
+                    )
+                raise RuntimeError(message)
+            output = getattr(result, "output", None)
+            if not isinstance(output, TicketReviewOutput):
+                raise RuntimeError(f"ticket review did not return structured output: {result!r}")
+            return TicketReviewResult(
+                approved=output.approved,
+                feedback=output.feedback,
+                cost_eur=cost_eur,
+            )
+        finally:
+            await asyncio.shield(_cancel_agent_session(agent, tracker, result))

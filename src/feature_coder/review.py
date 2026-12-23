@@ -45,6 +45,25 @@ safe to merge. When in doubt, do not approve — a human will decide.
 Return your decision as structured output.
 """
 
+TICKET_REVIEWER_INSTRUCTIONS = """You are the ticket reviewer of the feature-coder chain.
+You review a spec's ticket breakdown before coding starts and decide whether
+the tickets are ready to implement.
+
+You check:
+- Each ticket has a clear, testable done_when condition
+- Ticket scopes are specific enough to guide implementation
+- Dependencies (blocked_by) form a valid DAG with no cycles
+- The breakdown covers the spec's functional requirements
+- No ticket is too large (should be implementable in one session)
+- No ticket overlaps another's scope
+
+Be rigorous but fair. Minor wording issues are not rejection-worthy.
+Missing done_when, vague scopes, circular dependencies, or missing
+functional requirements ARE rejection-worthy.
+
+Return your verdict as structured output.
+"""
+
 JUDGE_INSTRUCTIONS = """You are the coherence judge of the feature-coder chain.
 You review a ticket's code changes and decide whether they are coherent with
 the ticket's scope and the spec's direction.
@@ -182,6 +201,20 @@ def build_approver_agent(
     )
 
 
+def build_ticket_reviewer(
+    *,
+    usage_reporter: Callable[[UsageSnapshot], None] | None = None,
+    session_tracker: SessionTracker | None = None,
+) -> agents.Agent:
+    return _build_review_agent(
+        name="feature-coder-ticket-reviewer",
+        instructions=TICKET_REVIEWER_INSTRUCTIONS,
+        model=REVIEW_MODEL,
+        usage_reporter=usage_reporter,
+        session_tracker=session_tracker,
+    )
+
+
 def build_judge_prompt(
     *,
     spec_body: str,
@@ -275,4 +308,22 @@ Reviewer — Spec axis:
 Danger rating: {danger_level} — {danger_reasons}
 CI state: {ci_state}
 {merge_section}
+"""
+
+
+def build_ticket_review_prompt(
+    *,
+    spec_body: str,
+    tickets_md: str,
+) -> str:
+    return f"""Spec:
+{spec_body}
+
+Ticket breakdown:
+{tickets_md}
+
+Review the tickets above. Are they ready to implement?
+Return your verdict as structured output with:
+- approved: true if all tickets are clear and implementable, false otherwise
+- feedback: specific issues if rejected, or confirmation if approved
 """
