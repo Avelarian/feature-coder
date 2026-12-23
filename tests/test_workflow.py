@@ -1221,7 +1221,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result.status, "completed")
-        self.assertIn("read_tickets:spec/001", backend.calls)
+        self.assertIn("read_tickets:main", backend.calls)
         self.assertNotIn("draft_tickets", backend.calls)
         self.assertNotIn("write_spec_file:tickets.md", backend.calls)
 
