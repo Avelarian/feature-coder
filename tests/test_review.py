@@ -49,11 +49,11 @@ class TestJudgeAgentBuilder(unittest.TestCase):
         kwargs = agent_class.call_args.kwargs
         self.assertNotIn("environment", kwargs)
 
-    def test_judge_agent_has_max_iterations_1(self) -> None:
+    def test_judge_agent_has_max_iterations_5(self) -> None:
         with patch("feature_coder.review.agents.Agent") as agent_class:
             build_judge_agent()
         kwargs = agent_class.call_args.kwargs
-        self.assertEqual(kwargs["max_iterations"], 1)
+        self.assertEqual(kwargs["max_iterations"], 5)
 
     def test_judge_agent_has_usage_meter_hook(self) -> None:
         from feature_coder.agent_hooks import UsageMeterHook
