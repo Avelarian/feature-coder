@@ -148,5 +148,66 @@ class TestJudgeWorkflowIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("AI judge found incoherence", source)
 
 
+class TestTicketReviewIdempotencyKey(unittest.IsolatedAsyncioTestCase):
+    """Verify the ticket review idempotency key includes a content hash.
+
+    The key must change when tickets_md changes, otherwise the SDK returns
+    a terminated session from a previous run with the same key.
+    """
+
+    async def _capture_idempotency_key(self, tickets_md: str) -> str:
+        import hashlib
+
+        from feature_coder.gitio import run_ticket_review
+        from feature_coder.models import Spec
+
+        captured_keys: list[str] = []
+
+        class FakeCompleted:
+            output = None
+
+            def __init__(self) -> None:
+                from feature_coder.gitio import TicketReviewOutput
+
+                self.output = TicketReviewOutput(approved=True, feedback="ok")
+
+        async def fake_run(*args: object, **kwargs: object) -> FakeCompleted:
+            key = kwargs["idempotency_key"]
+            assert isinstance(key, str)
+            captured_keys.append(key)
+            return FakeCompleted()
+
+        mock_agent = AsyncMock()
+        mock_agent.run = fake_run
+
+        spec = Spec(spec_id="002", title="Test", status="draft", body="Spec body")
+
+        with (
+            patch("feature_coder.review.build_ticket_reviewer", return_value=mock_agent),
+            patch("feature_coder.gitio._cancel_agent_session", new=AsyncMock()),
+        ):
+            await run_ticket_review(spec=spec, tickets_md=tickets_md)
+
+        expected_hash = hashlib.sha256(tickets_md.encode()).hexdigest()[:12]
+        expected_key = f"feature-coder-ticket-review/002/{expected_hash}"
+        self.assertEqual(captured_keys, [expected_key])
+        return captured_keys[0]
+
+    async def test_idempotency_key_includes_content_hash(self) -> None:
+        key = await self._capture_idempotency_key("tickets content A")
+        self.assertTrue(key.startswith("feature-coder-ticket-review/002/"))
+        self.assertEqual(len(key.split("/")[-1]), 12)
+
+    async def test_different_content_produces_different_key(self) -> None:
+        key_a = await self._capture_idempotency_key("tickets content A")
+        key_b = await self._capture_idempotency_key("tickets content B")
+        self.assertNotEqual(key_a, key_b)
+
+    async def test_same_content_produces_same_key(self) -> None:
+        key_a = await self._capture_idempotency_key("tickets content A")
+        key_b = await self._capture_idempotency_key("tickets content A")
+        self.assertEqual(key_a, key_b)
+
+
 if __name__ == "__main__":
     unittest.main()
