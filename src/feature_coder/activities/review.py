@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from ..models import ApproverResult, JudgeResult, ReviewAxisResult, Spec, Ticket
+from ..models import ApproverResult, JudgeResult, ReviewAxisResult, Spec, Ticket, TicketReviewResult
 from .heartbeat import heartbeat_activity
 
 
@@ -100,6 +100,35 @@ async def create_issue_activity(
     from .. import gitio
 
     return await gitio.create_issue(title, body, labels)
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def review_tickets_activity(
+    spec: Spec,
+    tickets_md: str,
+    spent_before_eur: float = 0.0,
+) -> TicketReviewResult:
+    from .. import gitio
+    from ..costing import UsageReporter
+    from ..review import REVIEW_MODEL
+    from .heartbeat import emit_heartbeat
+
+    reporter: UsageReporter
+
+    def publish(snapshot: object) -> None:
+        del snapshot
+        emit_heartbeat(reporter.details())
+
+    reporter = UsageReporter(
+        REVIEW_MODEL,
+        spent_before_eur=spent_before_eur,
+        on_report=publish,
+    )
+    return await gitio.run_ticket_review(
+        spec=spec,
+        tickets_md=tickets_md,
+        usage_reporter=reporter,
+    )
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=10))

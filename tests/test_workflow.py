@@ -34,6 +34,7 @@ from feature_coder.models import (
     SpecPrUpdate,
     SpecRunResult,
     Ticket,
+    TicketReviewResult,
     VerifyResult,
 )
 from feature_coder.pr_body import render_pr_body
@@ -137,6 +138,7 @@ class FakeBackend:
         verify_static_ok: bool = True,
         approver_approved: bool = True,
         review_error_findings: bool = False,
+        tickets_approved_by_ai: bool = True,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
@@ -154,6 +156,7 @@ class FakeBackend:
         self.verify_static_ok = verify_static_ok
         self.approver_approved = approver_approved
         self.review_error_findings = review_error_findings
+        self.tickets_approved_by_ai = tickets_approved_by_ai
         self.prs: dict[str, str] = {}
         self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
@@ -407,6 +410,19 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         return "https://github.com/x/y/issues/42"
 
     @act
+    async def review_tickets_activity(
+        spec: Spec,
+        tickets_md: str,
+        spent_before_eur: float = 0.0,
+    ) -> TicketReviewResult:
+        backend.calls.append("review_tickets")
+        return TicketReviewResult(
+            approved=backend.tickets_approved_by_ai,
+            feedback="Tickets look good" if backend.tickets_approved_by_ai else "Tickets need work",
+            cost_eur=0.0,
+        )
+
+    @act
     async def approve_and_merge_activity(
         spec: Spec,
         tickets_md: str,
@@ -497,6 +513,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         review_axis,
         post_pr_comment_activity,
         create_issue_activity,
+        review_tickets_activity,
         approve_and_merge_activity,
         get_pr_head_branch_activity,
         get_pr_base_branch_activity,
@@ -517,6 +534,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         ci_timeout_seconds: int | None = None,
         auto_merge: bool = False,
         calibration_pr: int | None = None,
+        auto_approve_tickets: bool = False,
         signal_after_start: Any = None,
     ) -> SpecRunResult:
         env = await WorkflowEnvironment.start_time_skipping()
@@ -546,6 +564,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                             input_data["auto_merge"] = auto_merge
                         if calibration_pr is not None:
                             input_data["calibration_pr"] = calibration_pr
+                        if not auto_approve_tickets:
+                            input_data["auto_approve_tickets"] = False
                         handle: Any = await client.start_workflow(
                             wf_cls,
                             input_data,
@@ -1135,17 +1155,40 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("status: blocked", body)
         self.assertIn("Total recorded cost: EUR 0.5500", body)
 
-    async def test_questions_pause_on_answers_signal(self) -> None:
+    async def test_questions_end_workflow_with_questions_raised(self) -> None:
         backend = FakeBackend(questions="Why is the sky blue?", check_plan=["green"])
 
-        async def signals(h: Any) -> None:
-            await h.signal("tickets_approved")
-            await h.signal("answers", "Because of Rayleigh scattering.")
-
-        result = await self._run_workflow(backend, "wf-q", signal_after_start=signals)
-        self.assertEqual(result.status, "completed")
+        result = await self._run_workflow(
+            backend,
+            "wf-q",
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "questions_raised")
         self.assertIn("questions.md", backend.written)
         self.assertIn("Why is the sky blue?", backend.written["questions.md"])
+
+    async def test_ai_ticket_approval_approved_proceeds(self) -> None:
+        backend = FakeBackend(tickets_approved_by_ai=True)
+        result = await self._run_workflow(
+            backend,
+            "wf-ai-approve",
+            auto_approve_tickets=True,
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertIn("review_tickets", backend.calls)
+
+    async def test_ai_ticket_approval_rejected_ends_workflow(self) -> None:
+        backend = FakeBackend(tickets_approved_by_ai=False)
+        result = await self._run_workflow(
+            backend,
+            "wf-ai-reject",
+            auto_approve_tickets=True,
+        )
+        self.assertEqual(result.status, "tickets_rejected")
+        self.assertIn("review_tickets", backend.calls)
+        self.assertIn("ticket_review.md", backend.written)
+        ticket_calls = [c for c in backend.calls if c.startswith("run_ticket:")]
+        self.assertEqual(len(ticket_calls), 0)
 
     async def test_cost_cap(self) -> None:
         backend = FakeBackend(cost=1.5)

@@ -20,6 +20,7 @@ from .review import (
     judge_ticket,
     post_pr_comment_activity,
     review_axis,
+    review_tickets_activity,
 )
 from .spec import draft_tickets, load_spec, read_tickets, write_spec_file
 from .verify import verify_static
@@ -43,6 +44,7 @@ __all__ = [
     "read_text_activity",
     "read_tickets",
     "review_axis",
+    "review_tickets_activity",
     "run_ticket",
     "ticket_integrated",
     "verify_static",

@@ -10,6 +10,13 @@ Decisions recorded in ADR 0006 (AI judge) and ADR 0007 (AI approver).
 ## Workflow changes
 
 ```
+1. Load spec from main, create spec/<id> branch
+2. Read tickets from spec branch
+3. AI ticket review (auto_approve_tickets=true, default)
+   ├─ Approved → proceed to ticket loop
+   ├─ Rejected → status=tickets_rejected, write ticket_review.md, end
+   └─ auto_approve_tickets=false → wait for human tickets_approved signal
+
 For each ticket (up to 3 attempts):
   1. Coding agent runs in sandbox → produces changes
   2. Worker writes changes to ticket branch
@@ -17,6 +24,7 @@ For each ticket (up to 3 attempts):
   4. AI judge reviews coherence (semantic: does it solve the ticket?)
      ├─ Coherent → fast-forward to spec branch, ticket done
      ├─ Not coherent → fix mode (judge feedback as fix_report)
+     ├─ Questions raised → status=questions_raised, write questions.md, END
      └─ 3 attempts exhausted → blocked
   5. Protected path check
 
@@ -29,6 +37,13 @@ After all tickets:
      ├─ danger=low + all checks green + auto_merge=true → approve + merge
      └─ otherwise → leaves PR open with comments, status=awaiting_human_merge
 ```
+
+## Policy: calibration findings vs production findings
+
+- **Calibration (merged PRs):** error findings → auto-create priority bug ticket
+  on target repo. Does NOT block anything (already merged).
+- **Production (open PRs):** error findings → danger=high → approver refuses
+  to merge. Status=awaiting_human_merge.
 
 ## Slice 1: Per-ticket AI judge
 
