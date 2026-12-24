@@ -32,14 +32,17 @@ class DiffPolicyResult:
     ok: bool
     violations: list[PolicyViolation]
 
+
 @dataclass
 class PolicyViolation:
     check: str
     path: str
     message: str
 
-def check_diff_policy(changes: list[FileChange], *,
-                       allow_non_ascii_paths: tuple[str, ...] = ()) -> DiffPolicyResult:
+
+def check_diff_policy(
+    changes: list[FileChange], *, allow_non_ascii_paths: tuple[str, ...] = ()
+) -> DiffPolicyResult:
     """Run deterministic policy checks on file changes. Blocking."""
 ```
 
@@ -78,6 +81,7 @@ diff policy checks. A match means: no auto-merge, PR labelled `needs-human`.
 class HumanTriggerResult:
     triggered: bool
     triggers: list[str]
+
 
 def check_human_triggers(changes: list[FileChange]) -> HumanTriggerResult:
     """Evaluate deterministic human-trigger rules. Non-blocking for the attempt,
