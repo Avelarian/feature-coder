@@ -234,6 +234,8 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         fix_report: str,
         idempotency_generation: int = 0,
         spent_before_eur: float = 0.0,
+        zone_patterns: tuple[str, ...] = (),
+        deny_patterns: tuple[str, ...] = (),
     ) -> AgentRunResult:
         backend.calls.append(f"run_ticket:{ticket.id}:a{attempt}")
         backend.run_generations.append((ticket.id, idempotency_generation))
@@ -271,10 +273,16 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         idempotency_key: str,
         message: str,
         ticket_trailer: str = "",
+        zone_patterns: tuple[str, ...] = (),
+        deny_patterns: tuple[str, ...] = (),
     ) -> str:
         backend.calls.append(f"write_changes:{branch}:{idempotency_key}")
         backend.change_sets[branch] = changes
         return f"written-sha-{branch}"
+
+    @act
+    async def load_repo_config_activity(branch: str) -> str:
+        return ""
 
     @act
     async def commit_sha(branch: str) -> str:
@@ -501,6 +509,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     return [
         check_github_token_activity,
         load_spec,
+        load_repo_config_activity,
         draft_tickets,
         read_tickets,
         write_spec_file,

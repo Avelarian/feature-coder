@@ -134,6 +134,52 @@ class TestParseTickets(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_tickets(bad)
 
+    def test_zone_field_parsed(self) -> None:
+        text = TICKETS_MD.replace(
+            "- blocked_by: [T1]\n",
+            "- blocked_by: [T1]\n- zone: backend-api\n",
+        )
+        tickets = parse_tickets(text)
+        self.assertEqual(tickets[1].zone, "backend-api")
+        self.assertEqual(tickets[0].zone, "")
+
+    def test_zone_roundtrip(self) -> None:
+        text = TICKETS_MD.replace(
+            "- blocked_by: [T1]\n",
+            "- blocked_by: [T1]\n- zone: backend-feature\n",
+        )
+        tickets = parse_tickets(text)
+        self.assertEqual(parse_tickets(render_tickets_md("001", tickets)), tickets)
+
+    def test_requires_new_file_parsed(self) -> None:
+        text = TICKETS_MD.replace(
+            "- blocked_by: [T1]\n",
+            "- blocked_by: [T1]\n- requires_new_file: [backend/migrations/*.sql]\n",
+        )
+        tickets = parse_tickets(text)
+        self.assertEqual(tickets[1].requires_new_file, ("backend/migrations/*.sql",))
+        self.assertEqual(tickets[0].requires_new_file, ())
+
+    def test_requires_new_file_roundtrip(self) -> None:
+        new_files = "backend/migrations/*.sql, backend/src/new.rs"
+        text = TICKETS_MD.replace(
+            "- blocked_by: [T1]\n",
+            f"- blocked_by: [T1]\n- requires_new_file: [{new_files}]\n",
+        )
+        tickets = parse_tickets(text)
+        self.assertEqual(parse_tickets(render_tickets_md("001", tickets)), tickets)
+
+    def test_zone_and_requires_new_file_combined(self) -> None:
+        fields = "- zone: backend-api\n- requires_new_file: [backend/migrations/*.sql]\n"
+        text = TICKETS_MD.replace(
+            "- blocked_by: [T1]\n",
+            f"- blocked_by: [T1]\n{fields}",
+        )
+        tickets = parse_tickets(text)
+        self.assertEqual(tickets[1].zone, "backend-api")
+        self.assertEqual(tickets[1].requires_new_file, ("backend/migrations/*.sql",))
+        self.assertEqual(parse_tickets(render_tickets_md("001", tickets)), tickets)
+
 
 if __name__ == "__main__":
     unittest.main()

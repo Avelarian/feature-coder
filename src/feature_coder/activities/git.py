@@ -17,6 +17,17 @@ async def check_github_token_activity() -> None:
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def load_repo_config_activity(branch: str) -> str:
+    """Load .feature-coder.yml from the target repo. Returns raw YAML text or empty."""
+    from .. import gitio
+
+    try:
+        return await gitio.read_text(".feature-coder.yml", branch)
+    except Exception:
+        return ""
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def read_text_activity(path: str, branch: str) -> str:
     from .. import gitio
 
@@ -52,6 +63,8 @@ async def write_file_changes_activity(
     idempotency_key: str,
     message: str,
     ticket_trailer: str = "",
+    zone_patterns: tuple[str, ...] = (),
+    deny_patterns: tuple[str, ...] = (),
 ) -> str:
     from .. import gitio
 
@@ -62,6 +75,8 @@ async def write_file_changes_activity(
         idempotency_key=idempotency_key,
         message=message,
         ticket_trailer=ticket_trailer,
+        zone_patterns=zone_patterns,
+        deny_patterns=deny_patterns,
     )
 
 

@@ -19,6 +19,7 @@ from .agent_hooks import (
 from .costing import UsageSnapshot, price_for_model
 from .models import Ticket
 from .sandbox_diff import SandboxDiffExtractor, SandboxDiffExtractorHook
+from .zone_guardrail import ZoneGuardrail
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
 CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "60"))
@@ -46,11 +47,19 @@ SANDBOX_PYTHON_SETUP = (
 
 BASE_INSTRUCTIONS = """You are the coder agent of the feature-coder chain.
 You work in a throwaway MistralSandbox with a fresh public clone of the target repo.
-Implement exactly one ticket, test-driven, inside its declared scope.
+Implement exactly one ticket, test-driven, inside its declared zone.
 Do not commit or push. Never touch protected paths or the default branch.
 Edit files in place using your file tools. Do not paste file contents in your answer;
 the worker reads changes directly from the sandbox. Return a report, spec questions,
 and infrastructure errors in the required JSON output.
+
+Repo conventions:
+- Module registration: new modules must be registered in the parent mod.rs file.
+- Migrations live in backend/migrations/ (NOT behind src/).
+- Test adapters: backend/src/adapters/memory.rs provides in-memory implementations for tests.
+- Files outside your zone are blocked at write time — you will get a "path denied" error.
+- If you need to edit a file outside your ticket's scope but inside the zone, go ahead;
+  it will be reported as scope drift, not blocked.
 """
 
 FIX_MODE_INSTRUCTIONS = """
@@ -86,6 +95,8 @@ def build_coder_agent(
     session_tracker: SessionTracker | None = None,
     diff_extractor: SandboxDiffExtractor | None = None,
     output_model: type[BaseModel] | None = None,
+    zone_patterns: tuple[str, ...] = (),
+    deny_patterns: tuple[str, ...] = (),
 ) -> agents.Agent:
     price_for_model(CODER_MODEL)
     tracker = session_tracker or SessionTracker()
@@ -109,6 +120,14 @@ def build_coder_agent(
         hooks.append(SandboxDiffExtractorHook(diff_extractor))
     if output_model is not None:
         hooks.append(make_structured_output_hook(output_model))
+    guardrails: list[agents.Hook] = []
+    if zone_patterns or deny_patterns:
+        guardrails.append(
+            ZoneGuardrail(
+                zone_patterns=zone_patterns,
+                deny_patterns=deny_patterns,
+            )
+        )
     return agents.Agent(
         model=CODER_MODEL,
         name="feature-coder-ticket",
@@ -116,4 +135,5 @@ def build_coder_agent(
         max_iterations=CODER_MAX_TURNS,
         environment=sandbox,
         hooks=hooks,
+        guardrails=guardrails,
     )

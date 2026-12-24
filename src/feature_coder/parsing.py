@@ -10,7 +10,7 @@ _FRONT_MATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.DOTALL)
 _KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 _TICKET_HEAD_RE = re.compile(r"^##\s+(\S+)\s*:\s*(.+?)\s*$", re.MULTILINE)
 _FIELD_RE = re.compile(
-    r"^\s*(?:-\s*)?(scope|blocked_by|checks|done_when)\s*:\s*(.+?)\s*$",
+    r"^\s*(?:-\s*)?(scope|blocked_by|checks|done_when|zone|requires_new_file)\s*:\s*(.+?)\s*$",
     re.MULTILINE,
 )
 
@@ -83,6 +83,8 @@ def parse_tickets(text: str) -> list[Ticket]:
                 blocked_by=_parse_list(fields.get("blocked_by", "")),
                 checks=_parse_list(fields["checks"]) if "checks" in fields else None,
                 done_when=fields.get("done_when", ""),
+                zone=fields.get("zone", ""),
+                requires_new_file=_parse_list(fields.get("requires_new_file", "")),
             )
         )
     ids = [t.id for t in tickets]
@@ -101,6 +103,10 @@ def render_tickets_md(spec_id: str, tickets: list[Ticket]) -> str:
         lines.append(f"## {t.id}: {t.title}")
         lines.append("")
         lines.append(f"- scope: {t.scope}")
+        if t.zone:
+            lines.append(f"- zone: {t.zone}")
+        if t.requires_new_file:
+            lines.append(f"- requires_new_file: [{', '.join(t.requires_new_file)}]")
         lines.append(f"- blocked_by: [{blocked}]")
         if t.checks is not None:
             lines.append(f"- checks: [{', '.join(t.checks)}]")

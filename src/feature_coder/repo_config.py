@@ -1,0 +1,164 @@
+"""Parse .feature-coder.yml from the target repo. Minimal YAML subset parser.
+
+Format supported (sufficient for repo config):
+  deny:
+    - pattern
+    - pattern
+  human_trigger:
+    - pattern
+  zones:
+    zone-name:
+      - pattern
+      - pattern
+
+No nested mappings beyond zones.<name>, no multi-line strings, no anchors.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class RepoConfig:
+    """Repo-level configuration from .feature-coder.yml."""
+
+    deny: tuple[str, ...] = ()
+    human_trigger: tuple[str, ...] = ()
+    zones: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def zone_patterns(self, zone_name: str) -> tuple[str, ...]:
+        """Return patterns for a zone, or empty tuple if zone is unknown."""
+        return self.zones.get(zone_name, ())
+
+    def all_zone_patterns(self) -> tuple[str, ...]:
+        """Return all patterns from all zones combined."""
+        result: list[str] = []
+        for patterns in self.zones.values():
+            result.extend(patterns)
+        return tuple(result)
+
+
+_DEFAULT_DENY: tuple[str, ...] = (
+    "AGENTS.md",
+    "GLOSSARY.md",
+    "docs/adr/",
+    ".agents/",
+    ".github/workflows/",
+    ".gitlab-ci.yml",
+    ".circleci/",
+)
+
+_DEFAULT_ZONES: dict[str, tuple[str, ...]] = {
+    "backend-feature": (
+        "backend/src/**",
+        "backend/tests/**",
+        "backend/migrations/**",
+    ),
+    "backend-api": (
+        "backend/src/**",
+        "backend/tests/**",
+        "backend/migrations/**",
+    ),
+    "frontend-feature": (
+        "frontend/src/**",
+        "frontend/tests/**",
+    ),
+}
+
+
+def default_repo_config() -> RepoConfig:
+    """Return the default config used when .feature-coder.yml is absent."""
+    return RepoConfig(
+        deny=_DEFAULT_DENY,
+        human_trigger=(),
+        zones=dict(_DEFAULT_ZONES),
+    )
+
+
+class RepoConfigParseError(ValueError):
+    pass
+
+
+def _strip_comment(line: str) -> str:
+    """Remove trailing comments (naive: only full-line or preceded by space)."""
+    stripped = line.rstrip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    in_quote: str | None = None
+    for i, ch in enumerate(stripped):
+        if ch in ("'", '"'):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+        elif ch == "#" and in_quote is None and i > 0 and stripped[i - 1] == " ":
+            return stripped[:i].rstrip()
+    return stripped
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def parse_repo_config(text: str) -> RepoConfig:
+    """Parse .feature-coder.yml content into a RepoConfig."""
+    deny: list[str] = []
+    human_trigger: list[str] = []
+    zones: dict[str, list[str]] = {}
+
+    current_top_key: str | None = None
+    current_zone: str | None = None
+
+    for raw_line in text.splitlines():
+        line = _strip_comment(raw_line)
+        if not line:
+            continue
+
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+
+        if indent == 0:
+            current_zone = None
+            if stripped.endswith(":"):
+                key = stripped[:-1].strip()
+                if key in ("deny", "human_trigger", "zones"):
+                    current_top_key = key
+                else:
+                    current_top_key = None
+            else:
+                current_top_key = None
+            continue
+
+        if current_top_key is None:
+            continue
+
+        if current_top_key in ("deny", "human_trigger"):
+            if stripped.startswith("- "):
+                value = _unquote(stripped[2:].strip())
+                if value:
+                    if current_top_key == "deny":
+                        deny.append(value)
+                    else:
+                        human_trigger.append(value)
+            continue
+
+        if current_top_key == "zones":
+            if indent == 2 and stripped.endswith(":") and not stripped.startswith("- "):
+                zone_name = _unquote(stripped[:-1].strip())
+                current_zone = zone_name
+                if zone_name not in zones:
+                    zones[zone_name] = []
+            elif indent >= 4 and stripped.startswith("- ") and current_zone is not None:
+                value = _unquote(stripped[2:].strip())
+                if value:
+                    zones[current_zone].append(value)
+
+    return RepoConfig(
+        deny=tuple(deny),
+        human_trigger=tuple(human_trigger),
+        zones={name: tuple(patterns) for name, patterns in zones.items()},
+    )

@@ -21,6 +21,8 @@ class Ticket:
     blocked_by: tuple[str, ...] = ()
     checks: tuple[str, ...] | None = None
     done_when: str = ""
+    zone: str = ""
+    requires_new_file: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,7 @@ class AgentRunResult:
     questions: str
     cost_eur: float
     infrastructure_error: str = ""
+    scope_drift: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +80,8 @@ class TicketResult:
     commit_sha: str
     report: str
     cost_eur: float
+    scope_drift: tuple[str, ...] = ()
+    required_files_missing: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,6 +102,7 @@ class SpecRunResult:
     pr_url: str = ""
     tickets: list[TicketResult] = field(default_factory=list)
     total_cost_eur: float = 0.0
+    total_scope_drift_count: int = 0
     calibration_standards_json: str = ""
     calibration_spec_review_json: str = ""
     calibration_danger_rating_json: str = ""
