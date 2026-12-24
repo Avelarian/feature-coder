@@ -108,9 +108,8 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
 
         run_kwargs = agent.run.await_args.kwargs
         self.assertIs(run_kwargs["output_type"], CoderOutput)
-        self.assertEqual(
-            run_kwargs["idempotency_key"],
-            "feature-coder-agent/001/T4/a1",
+        self.assertTrue(
+            run_kwargs["idempotency_key"].startswith("feature-coder-agent/001/T4/a1/"),
         )
         builder_kwargs = builder.call_args.kwargs
         self.assertEqual(builder_kwargs["project"], "backend")
@@ -188,9 +187,10 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(builder.call_args.kwargs["project"], "frontend")
         self.assertNotIn("rustup", builder.call_args.kwargs["setup_script"])
         self.assertTrue(builder.call_args.kwargs["fix_mode"])
-        self.assertEqual(
-            agent.run.await_args.kwargs["idempotency_key"],
-            "feature-coder-agent/001/T6/a2",
+        self.assertTrue(
+            agent.run.await_args.kwargs["idempotency_key"].startswith(
+                "feature-coder-agent/001/T6/a2/"
+            ),
         )
         self.assertIn("previous report", agent.run.await_args.args[0])
 
@@ -363,25 +363,28 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
 
         await call_runtime(agent, attempt=3, idempotency_generation=2)
 
-        self.assertEqual(
-            agent.run.await_args.kwargs["idempotency_key"],
-            "feature-coder-agent/001/T4/a3/i2",
+        self.assertTrue(
+            agent.run.await_args.kwargs["idempotency_key"].startswith(
+                "feature-coder-agent/001/T4/a3/i2/"
+            ),
         )
 
-    async def test_retry_uses_the_same_idempotency_key(self) -> None:
+    async def test_retry_uses_fresh_idempotency_key(self) -> None:
+        """Each invocation gets a unique nonce so the SDK starts a fresh session.
+
+        A deterministic key would return a previously closed session from the
+        SDK's in-memory cache (runtime.start_once), raising LocalSessionClosedError.
+        """
         agent, session = make_agent(CoderOutput(report="done"))
 
         await call_runtime(agent, attempt=3)
         await call_runtime(agent, attempt=3)
 
         keys = [call.kwargs["idempotency_key"] for call in agent.run.await_args_list]
-        self.assertEqual(
-            keys,
-            [
-                "feature-coder-agent/001/T4/a3",
-                "feature-coder-agent/001/T4/a3",
-            ],
-        )
+        self.assertEqual(len(keys), 2)
+        self.assertNotEqual(keys[0], keys[1])
+        for key in keys:
+            self.assertTrue(key.startswith("feature-coder-agent/001/T4/a3/"))
         self.assertEqual(session.cancel.await_count, 2)
 
 
