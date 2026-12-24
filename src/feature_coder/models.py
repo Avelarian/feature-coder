@@ -170,3 +170,22 @@ class TicketReviewResult:
     approved: bool
     feedback: str
     cost_eur: float = 0.0
+
+
+@dataclass(frozen=True)
+class PolicyViolation:
+    check: str
+    path: str
+    message: str
+
+
+@dataclass(frozen=True)
+class DiffPolicyResult:
+    ok: bool
+    violations: tuple[PolicyViolation, ...]
+
+
+@dataclass(frozen=True)
+class HumanTriggerResult:
+    triggered: bool
+    triggers: tuple[str, ...]

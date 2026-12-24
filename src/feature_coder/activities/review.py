@@ -148,6 +148,7 @@ async def approve_and_merge_activity(
     spent_before_eur: float = 0.0,
     read_only: bool = False,
     pr_number: int | None = None,
+    human_triggers: tuple[str, ...] = (),
 ) -> ApproverResult:
     from .. import gitio
     from ..costing import UsageReporter
@@ -189,7 +190,35 @@ async def approve_and_merge_activity(
             cost_eur=result.cost_eur,
         )
 
+    # Audit: log the merge decision with all gate results
+    import logging
+
+    audit_logger = logging.getLogger("feature_coder.audit")
+    audit_logger.info(
+        "merge_decision pr=%s danger=%s ci=%s triggers=%s auto_merge=%s approved=%s",
+        pr_url,
+        danger_level,
+        ci_state,
+        list(human_triggers),
+        auto_merge,
+        result.approved,
+    )
+
     merged = False
+    # Human triggers block auto-merge regardless of AI approval
+    if human_triggers:
+        audit_logger.info("merge_blocked reason=human_triggers triggers=%s", list(human_triggers))
+        return ApproverResult(
+            approved=result.approved,
+            merged=False,
+            comments=(
+                f"{result.comments}\n\n"
+                f"**Needs human review** — deterministic triggers matched:\n"
+                + "\n".join(f"- `{t}`" for t in human_triggers)
+            ),
+            cost_eur=result.cost_eur,
+        )
+
     if result.approved and auto_merge and danger_level == "low" and ci_state == "green":
         await gitio.approve_pr(pr_url, result.comments)
         await gitio.merge_pr(pr_url)
