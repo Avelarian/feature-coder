@@ -149,10 +149,12 @@ class TestJudgeWorkflowIntegration(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTicketReviewIdempotencyKey(unittest.IsolatedAsyncioTestCase):
-    """Verify the ticket review idempotency key includes a content hash.
+    """Verify the ticket review idempotency key includes content hash + unique nonce.
 
-    The key must change when tickets_md changes, otherwise the SDK returns
-    a terminated session from a previous run with the same key.
+    The content hash scopes the key to the tickets content. The random nonce
+    ensures each invocation gets a fresh SDK session — a deterministic key would
+    return a previously closed session from the SDK's in-memory cache
+    (runtime.start_once), raising LocalSessionClosedError.
     """
 
     async def _capture_idempotency_key(self, tickets_md: str) -> str:
@@ -189,24 +191,33 @@ class TestTicketReviewIdempotencyKey(unittest.IsolatedAsyncioTestCase):
             await run_ticket_review(spec=spec, tickets_md=tickets_md)
 
         expected_hash = hashlib.sha256(tickets_md.encode()).hexdigest()[:12]
-        expected_key = f"feature-coder-ticket-review/002/{expected_hash}"
-        self.assertEqual(captured_keys, [expected_key])
+        expected_prefix = f"feature-coder-ticket-review/002/{expected_hash}/"
+        self.assertEqual(len(captured_keys), 1)
+        self.assertTrue(captured_keys[0].startswith(expected_prefix))
         return captured_keys[0]
 
     async def test_idempotency_key_includes_content_hash(self) -> None:
         key = await self._capture_idempotency_key("tickets content A")
-        self.assertTrue(key.startswith("feature-coder-ticket-review/002/"))
-        self.assertEqual(len(key.split("/")[-1]), 12)
+        parts = key.split("/")
+        self.assertEqual(parts[0], "feature-coder-ticket-review")
+        self.assertEqual(parts[1], "002")
+        self.assertEqual(len(parts[2]), 12)  # content hash
+        self.assertEqual(len(parts[3]), 12)  # unique nonce
 
     async def test_different_content_produces_different_key(self) -> None:
         key_a = await self._capture_idempotency_key("tickets content A")
         key_b = await self._capture_idempotency_key("tickets content B")
         self.assertNotEqual(key_a, key_b)
 
-    async def test_same_content_produces_same_key(self) -> None:
+    async def test_same_content_produces_different_keys(self) -> None:
+        """Each invocation gets a fresh nonce, even with identical content."""
         key_a = await self._capture_idempotency_key("tickets content A")
         key_b = await self._capture_idempotency_key("tickets content A")
-        self.assertEqual(key_a, key_b)
+        self.assertNotEqual(key_a, key_b)
+        # But the content hash prefix is the same
+        prefix_a = key_a.rsplit("/", 1)[0]
+        prefix_b = key_b.rsplit("/", 1)[0]
+        self.assertEqual(prefix_a, prefix_b)
 
 
 if __name__ == "__main__":

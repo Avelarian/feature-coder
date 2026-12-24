@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
@@ -79,6 +80,17 @@ def _agent_model_key() -> Any:
             os.environ.pop("MISTRAL_API_KEY", None)
         else:
             os.environ["MISTRAL_API_KEY"] = old
+
+
+def _idempotency_nonce() -> str:
+    """Unique per activity invocation, so each agent run gets a fresh SDK session.
+
+    The Mistral Agents SDK caches local sessions in-memory by idempotency_key
+    (runtime.start_once). A deterministic key returns a previously closed session
+    on retry, raising LocalSessionClosedError. A random nonce per invocation
+    ensures every agent run starts a fresh session.
+    """
+    return uuid.uuid4().hex[:12]
 
 
 async def _rest(method: str, path: str, **kwargs: Any) -> httpx.Response:
@@ -751,6 +763,7 @@ async def run_agent_in_sandbox(
     idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
     if idempotency_generation:
         idempotency_key += f"/i{idempotency_generation}"
+    idempotency_key += f"/{_idempotency_nonce()}"
     result: Any = None
     with _agent_model_key():
         try:
@@ -886,7 +899,8 @@ async def run_judge(
         agent_report=agent_report,
     )
 
-    idempotency_key = f"feature-coder-judge/{spec.spec_id}/{ticket.id}/{ticket_branch}"
+    nonce = _idempotency_nonce()
+    idempotency_key = f"feature-coder-judge/{spec.spec_id}/{ticket.id}/{ticket_branch}/{nonce}"
     result: Any = None
     with _agent_model_key():
         try:
@@ -983,7 +997,8 @@ async def run_review_axis(
         verify_log=verify_log,
     )
 
-    idempotency_key = f"feature-coder-review-{axis}/{spec.spec_id}/{spec_branch}"
+    nonce = _idempotency_nonce()
+    idempotency_key = f"feature-coder-review-{axis}/{spec.spec_id}/{spec_branch}/{nonce}"
     result: Any = None
     with _agent_model_key():
         try:
@@ -1156,7 +1171,8 @@ async def run_approver(
         auto_merge=auto_merge,
     )
 
-    idempotency_key = f"feature-coder-approver/{spec.spec_id}/{spec_branch}"
+    nonce = _idempotency_nonce()
+    idempotency_key = f"feature-coder-approver/{spec.spec_id}/{spec_branch}/{nonce}"
     result: Any = None
     with _agent_model_key():
         try:
@@ -1244,7 +1260,8 @@ async def run_ticket_review(
     )
 
     content_hash = hashlib.sha256(tickets_md.encode()).hexdigest()[:12]
-    idempotency_key = f"feature-coder-ticket-review/{spec.spec_id}/{content_hash}"
+    nonce = _idempotency_nonce()
+    idempotency_key = f"feature-coder-ticket-review/{spec.spec_id}/{content_hash}/{nonce}"
     result: Any = None
     with _agent_model_key():
         try:
