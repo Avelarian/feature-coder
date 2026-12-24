@@ -25,6 +25,7 @@ from ..activities import (
     get_pr_base_branch_activity,
     get_pr_head_branch_activity,
     judge_ticket,
+    load_repo_config_activity,
     load_spec,
     open_pr_activity,
     poll_checks,
@@ -43,6 +44,7 @@ from ..activities import (
 from ..constants import BASE_BRANCH, TARGET_REPO
 from ..diff_policy import check_diff_policy
 from ..errors import heartbeat_attempt_cost, is_infra_error, root_error
+from ..file_changes import check_required_files, validate_file_changes
 from ..human_triggers import check_human_triggers
 from ..models import (
     AgentRunResult,
@@ -58,6 +60,7 @@ from ..models import (
     TicketResult,
     VerifyResult,
 )
+from ..repo_config import RepoConfig, default_repo_config, parse_repo_config
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -89,6 +92,7 @@ class FeatureCoderWorkflow:
         self._ticket_deadline: datetime | None = None
         self._infra_notes: list[str] = []
         self._human_triggers: list[str] = []
+        self._repo_config: RepoConfig = default_repo_config()
 
     @workflows.workflow.signal(name="tickets_approved")
     async def on_tickets_approved(self) -> None:
@@ -135,6 +139,12 @@ class FeatureCoderWorkflow:
         spec = await self._call(load_spec, spec_id)
         spec_branch = f"spec/{spec_id}"
         await self._call(ensure_branch_activity, BASE_BRANCH, spec_branch)
+
+        repo_config_text = await self._call(load_repo_config_activity, spec_branch)
+        if repo_config_text.strip():
+            self._repo_config = parse_repo_config(repo_config_text)
+        else:
+            self._repo_config = default_repo_config()
 
         tickets_md = await self._call(read_tickets, spec.spec_id, BASE_BRANCH)
 
@@ -190,6 +200,7 @@ class FeatureCoderWorkflow:
                 result.status = "paused_max_tickets"
 
         result.total_cost_eur = spent
+        result.total_scope_drift_count = sum(len(t.scope_drift) for t in result.tickets)
 
         verify = VerifyResult(static_ok=True, static_log="", ci_state="", ci_log="")
         if result.status == "completed":
@@ -456,6 +467,10 @@ class FeatureCoderWorkflow:
         cap_eur: float,
         spent_so_far: float,
     ) -> TicketOutcome:
+        zone_patterns: tuple[str, ...] = ()
+        if ticket.zone:
+            zone_patterns = self._repo_config.zone_patterns(ticket.zone)
+        deny_patterns = self._repo_config.deny
         self._ticket_deadline = workflows.workflow.now() + timedelta(
             minutes=decisions.TICKET_TIMEOUT_MINUTES
         )
@@ -463,6 +478,7 @@ class FeatureCoderWorkflow:
         attempts = 0
         fix_report = ""
         cost_state = {"eur": 0.0}
+        scope_drift: tuple[str, ...] = ()
         while attempts < decisions.MAX_ATTEMPTS:
             if decisions.is_capped(spent_so_far + cost_state["eur"], cap_eur):
                 self._ticket_deadline = None
@@ -476,6 +492,7 @@ class FeatureCoderWorkflow:
                         commit_sha="",
                         report="cost cap reached",
                         cost_eur=cost_state["eur"],
+                        scope_drift=scope_drift,
                     ),
                 )
             requested_attempt = attempts + 1
@@ -508,6 +525,7 @@ class FeatureCoderWorkflow:
                             f"{decisions.MAX_ATTEMPTS}-attempt limit; no agent run started"
                         ),
                         cost_eur=cost_state["eur"],
+                        scope_drift=scope_drift,
                     ),
                 )
 
@@ -527,6 +545,8 @@ class FeatureCoderWorkflow:
                     fix_report,
                     generation,
                     spent_so_far + cost_state["eur"],
+                    zone_patterns,
+                    deny_patterns,
                 )
 
             def recover_agent_cost(error: BaseException) -> None:
@@ -566,10 +586,35 @@ class FeatureCoderWorkflow:
                         commit_sha="",
                         report="cost cap reached",
                         cost_eur=cost_state["eur"],
+                        scope_drift=scope_drift,
                     ),
                 )
             attempts = attempt
             cost_state["eur"] += run.cost_eur
+
+            # Check requires_new_file deterministically before writing
+            missing_required = check_required_files(list(run.changes), ticket.requires_new_file)
+            if missing_required:
+                fix_report = (
+                    f"Required new files not created: {list(missing_required)}\n"
+                    f"Your done_when requires these files to be created as new files.\n"
+                    f"Create them before finishing.\n\nPrevious report:\n{run.report}"
+                )
+                continue
+
+            # Compute scope drift (advisory) before writing
+            if zone_patterns:
+                try:
+                    validation = validate_file_changes(
+                        list(run.changes),
+                        ticket.scope,
+                        zone_patterns=zone_patterns,
+                        deny_patterns=deny_patterns,
+                    )
+                    scope_drift = validation.scope_drift
+                except Exception:
+                    pass
+
             written_sha = await self._call(
                 write_file_changes_activity,
                 branch,
@@ -578,6 +623,8 @@ class FeatureCoderWorkflow:
                 f"feature-coder-write/{spec.spec_id}/{ticket.id}/a{attempt}",
                 f"feature-coder: {spec.spec_id} {ticket.id} attempt {attempt}",
                 f"Feature-Coder-Ticket: {spec.spec_id}-{ticket.id}",
+                zone_patterns,
+                deny_patterns,
             )
 
             # Deterministic diff policy checks (blocking, like a linter)
@@ -625,6 +672,7 @@ class FeatureCoderWorkflow:
                             commit_sha=written_sha,
                             report="cost cap reached after judge",
                             cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
                         ),
                     )
 
@@ -657,6 +705,7 @@ class FeatureCoderWorkflow:
                             run.questions,
                         ),
                         cost_eur=cost_state["eur"],
+                        scope_drift=scope_drift,
                     ),
                 )
             action = decisions.next_action(ok, attempts)
@@ -687,6 +736,7 @@ class FeatureCoderWorkflow:
                                 check.log,
                             ),
                             cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
                         ),
                     )
                 return TicketOutcome(
@@ -699,6 +749,7 @@ class FeatureCoderWorkflow:
                         commit_sha=written_sha,
                         report=self._report(run.report, check.log),
                         cost_eur=cost_state["eur"],
+                        scope_drift=scope_drift,
                     ),
                 )
             if action == "blocked":
@@ -717,6 +768,7 @@ class FeatureCoderWorkflow:
                             run.report,
                         ),
                         cost_eur=cost_state["eur"],
+                        scope_drift=scope_drift,
                     ),
                 )
             if check.state == "red":

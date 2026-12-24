@@ -264,9 +264,23 @@ async def write_file_changes(
     idempotency_key: str,
     message: str,
     ticket_trailer: str = "",
+    zone_patterns: tuple[str, ...] = (),
+    deny_patterns: tuple[str, ...] = (),
 ) -> str:
     """Validate and atomically commit file changes through the Git Data API."""
-    validated = validate_file_changes(changes, scope)
+    result = validate_file_changes(
+        changes,
+        scope,
+        zone_patterns=zone_patterns,
+        deny_patterns=deny_patterns if deny_patterns else PROTECTED_PATHS,
+    )
+    validated = result.changes
+    if result.scope_drift:
+        import logging
+
+        logging.getLogger("feature_coder.audit").info(
+            "scope_drift branch=%s files=%s", branch, list(result.scope_drift)
+        )
     if not idempotency_key.strip():
         raise ValueError("idempotency_key must not be empty")
 
@@ -724,6 +738,8 @@ async def run_agent_in_sandbox(
     idempotency_generation: int = 0,
     *,
     usage_reporter: UsageReporter | None = None,
+    zone_patterns: tuple[str, ...] = (),
+    deny_patterns: tuple[str, ...] = (),
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch.
 
@@ -757,6 +773,8 @@ async def run_agent_in_sandbox(
         session_tracker=tracker,
         diff_extractor=diff_extractor,
         output_model=CoderOutput,
+        zone_patterns=zone_patterns,
+        deny_patterns=deny_patterns,
     )
     prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
 

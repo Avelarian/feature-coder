@@ -25,6 +25,8 @@ async def run_ticket(
     fix_report: str,
     idempotency_generation: int = 0,
     spent_before_eur: float = 0.0,
+    zone_patterns: tuple[str, ...] = (),
+    deny_patterns: tuple[str, ...] = (),
 ) -> AgentRunResult:
     from .. import gitio
     from ..agent import CODER_MODEL
@@ -49,6 +51,8 @@ async def run_ticket(
             fix_report,
             idempotency_generation,
             usage_reporter=reporter,
+            zone_patterns=zone_patterns,
+            deny_patterns=deny_patterns,
         ),
         reporter.details,
     )
