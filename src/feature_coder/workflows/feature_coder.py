@@ -41,7 +41,9 @@ from ..activities import (
     write_spec_file,
 )
 from ..constants import BASE_BRANCH, TARGET_REPO
+from ..diff_policy import check_diff_policy
 from ..errors import heartbeat_attempt_cost, is_infra_error, root_error
+from ..human_triggers import check_human_triggers
 from ..models import (
     AgentRunResult,
     CheckStatus,
@@ -86,6 +88,7 @@ class FeatureCoderWorkflow:
         self._consecutive_infra = 0
         self._ticket_deadline: datetime | None = None
         self._infra_notes: list[str] = []
+        self._human_triggers: list[str] = []
 
     @workflows.workflow.signal(name="tickets_approved")
     async def on_tickets_approved(self) -> None:
@@ -298,6 +301,9 @@ class FeatureCoderWorkflow:
                 verify.ci_state,
                 self._auto_merge,
                 spent,
+                False,
+                None,
+                tuple(self._human_triggers),
             )
             spent += approver.cost_eur
             result.total_cost_eur = spent
@@ -573,6 +579,24 @@ class FeatureCoderWorkflow:
                 f"feature-coder: {spec.spec_id} {ticket.id} attempt {attempt}",
                 f"Feature-Coder-Ticket: {spec.spec_id}-{ticket.id}",
             )
+
+            # Deterministic diff policy checks (blocking, like a linter)
+            policy = check_diff_policy(list(run.changes))
+            if not policy.ok:
+                violation_lines = "\n".join(
+                    f"  - [{v.check}] {v.path}: {v.message}" for v in policy.violations
+                )
+                fix_report = (
+                    f"Diff policy violations (deterministic, blocking):\n{violation_lines}\n\n"
+                    f"Previous report:\n{run.report}"
+                )
+                continue
+
+            # Deterministic human triggers (non-blocking, but prevent auto-merge)
+            triggers = check_human_triggers(list(run.changes))
+            if triggers.triggered:
+                self._human_triggers.extend(triggers.triggers)
+
             check = await self._poll_ci(written_sha, decisions.required_checks(ticket))
             protected_ok = await self._call(protected_check, spec_branch, written_sha)
 

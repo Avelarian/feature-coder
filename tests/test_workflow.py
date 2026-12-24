@@ -440,6 +440,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         spent_before_eur: float = 0.0,
         read_only: bool = False,
         pr_number: int | None = None,
+        human_triggers: tuple[str, ...] = (),
     ) -> ApproverResult:
         backend.calls.append(
             f"approver:auto_merge={auto_merge}:read_only={read_only}:pr={pr_number}"
@@ -451,6 +452,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
             and danger_level == "low"
             and ci_state == "green"
             and not read_only
+            and not human_triggers
         )
         return ApproverResult(
             approved=approved,
