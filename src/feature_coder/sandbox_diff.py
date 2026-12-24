@@ -131,20 +131,31 @@ class SandboxDiffExtractorHook(agents.Hook):
         entries = _parse_git_status_z(raw)
         changes: list[FileChange] = []
         for kind, path, old_path in entries:
+            # git status returns paths relative to cwd (self._workspace).
+            # sandbox.read_file() resolves relative paths against the sandbox
+            # workspace root (/workspace), NOT the cwd. So we must pass the
+            # full absolute path to read_file, while keeping the relative
+            # path in FileChange for scope validation.
+            full_path = f"{self._workspace}/{path}"
             if kind == "renamed" and old_path is not None:
                 changes.append(FileChange(path=old_path, content=None))
-                content = await self._read_text(sandbox, path)
+                content = await self._read_text(sandbox, full_path, path)
                 changes.append(FileChange(path=path, content=content))
             elif kind == "deleted":
                 changes.append(FileChange(path=path, content=None))
             else:
-                content = await self._read_text(sandbox, path)
+                content = await self._read_text(sandbox, full_path, path)
                 changes.append(FileChange(path=path, content=content))
         return changes
 
-    async def _read_text(self, sandbox: Any, path: str) -> str:
-        data: bytes = await sandbox.read_file(path, max_bytes=_MAX_FILE_BYTES)
+    async def _read_text(self, sandbox: Any, full_path: str, relative_path: str) -> str:
+        try:
+            data: bytes = await sandbox.read_file(full_path, max_bytes=_MAX_FILE_BYTES)
+        except FileNotFoundError as error:
+            raise RuntimeError(
+                f"file not found in sandbox: {full_path} (relative: {relative_path})"
+            ) from error
         try:
             return str(data.decode("utf-8"))
         except UnicodeDecodeError as error:
-            raise RuntimeError(f"binary file (not UTF-8): {path}") from error
+            raise RuntimeError(f"binary file (not UTF-8): {relative_path}") from error
