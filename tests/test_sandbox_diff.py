@@ -100,6 +100,7 @@ class TestSandboxDiffExtractorHook(unittest.IsolatedAsyncioTestCase):
     def _make_ctx(self, git_output: bytes, files: dict[str, bytes]) -> MagicMock:
         ctx = MagicMock()
         ctx.sandbox = MagicMock()
+        workspace = "/workspace/fambank"
 
         async def fake_execute(command: str, **kwargs: object) -> MagicMock:
             result = MagicMock()
@@ -109,13 +110,29 @@ class TestSandboxDiffExtractorHook(unittest.IsolatedAsyncioTestCase):
             return result
 
         async def fake_read_file(path: str, *, max_bytes: int = 1024 * 1024) -> bytes:
-            if path not in files:
+            # Strip workspace prefix — read_file now receives full paths
+            relative = path.removeprefix(f"{workspace}/")
+            if relative not in files:
                 raise FileNotFoundError(path)
-            return files[path]
+            return files[relative]
 
         ctx.sandbox.execute = AsyncMock(side_effect=fake_execute)
         ctx.sandbox.read_file = AsyncMock(side_effect=fake_read_file)
         return ctx
+
+    async def test_read_file_receives_full_path(self) -> None:
+        """Verify read_file is called with the full workspace path, not relative."""
+        ext = SandboxDiffExtractor()
+        hook = SandboxDiffExtractorHook(ext)
+        ctx = self._make_ctx(b"?? new.rs\x00", {"new.rs": b"content"})
+        await hook.post_agent_turn(ctx, MagicMock())
+
+        call_args = ctx.sandbox.read_file.call_args
+        called_path = call_args.args[0] if call_args.args else call_args.kwargs.get("path", "")
+        self.assertEqual(called_path, "/workspace/fambank/new.rs")
+
+        # FileChange.path should still be relative
+        self.assertEqual(ext.changes[0].path, "new.rs")
 
     async def test_extracts_created_file(self) -> None:
         ext = SandboxDiffExtractor()
