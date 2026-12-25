@@ -44,8 +44,10 @@ from .models import (
     ReviewAxisResult,
     Spec,
     SpecPrUpdate,
+    SubTicket,
     Ticket,
     TicketReviewResult,
+    TicketSplitResult,
 )
 from .pr_body import render_pr_body
 
@@ -625,6 +627,20 @@ class TicketReviewOutput(BaseModel):
     feedback: str
 
 
+class SubTicketOutput(BaseModel):
+    suffix: str
+    title: str
+    scope: str
+    done_when: str
+    requires_new_file: list[str] = []
+
+
+class TicketSplitOutput(BaseModel):
+    should_split: bool
+    reason: str
+    sub_tickets: list[SubTicketOutput] = []
+
+
 async def get_diff(base: str, head: str) -> str:
     """Unified diff text between two branches via the GitHub compare API."""
     response = await _rest(
@@ -749,7 +765,7 @@ async def run_agent_in_sandbox(
     """
     from mistralai import agents
 
-    from .agent import CODER_MODEL, build_coder_agent, project_for_ticket
+    from .agent import CODER_MAX_TURNS, CODER_MODEL, build_coder_agent, project_for_ticket
     from .agent_hooks import SessionTracker
     from .sandbox_diff import SandboxDiffExtractor
 
@@ -795,6 +811,7 @@ async def run_agent_in_sandbox(
                 raise InfraError("infra: coder turn is still running")
             reporter.validate()
             cost_eur = reporter.snapshot().cost_eur
+            stop_reason = str(getattr(result, "stop_reason", "") or "")
             if isinstance(result, agents.Failed):
                 error = result.error
                 message = f"coder agent turn failed: {error.message}"
@@ -805,10 +822,26 @@ async def run_agent_in_sandbox(
                         questions="",
                         cost_eur=cost_eur,
                         infrastructure_error=message,
+                        stop_reason=stop_reason,
                     )
                 raise RuntimeError(message)
             output = getattr(result, "output", None)
             if not isinstance(output, CoderOutput):
+                if stop_reason == "iteration_limit":
+                    partial_text = str(getattr(result, "text", "") or "")
+                    changes = tuple(diff_extractor.changes)
+                    return AgentRunResult(
+                        changes=changes,
+                        report=(
+                            f"ITERATION LIMIT: agent exhausted its turn budget "
+                            f"({CODER_MAX_TURNS} turns) before completing the ticket.\n\n"
+                            f"Partial progress:\n{partial_text}\n\n"
+                            f"Files modified so far: {[c.path for c in changes]}"
+                        ),
+                        questions="",
+                        cost_eur=cost_eur,
+                        stop_reason=stop_reason,
+                    )
                 raise RuntimeError(f"coder agent did not return structured output: {result!r}")
             if output.infrastructure_error.strip():
                 return AgentRunResult(
@@ -817,6 +850,7 @@ async def run_agent_in_sandbox(
                     questions="",
                     cost_eur=cost_eur,
                     infrastructure_error=output.infrastructure_error.strip(),
+                    stop_reason=stop_reason,
                 )
             if diff_extractor.error is not None:
                 return AgentRunResult(
@@ -825,6 +859,7 @@ async def run_agent_in_sandbox(
                     questions=output.questions,
                     cost_eur=cost_eur,
                     infrastructure_error=diff_extractor.error,
+                    stop_reason=stop_reason,
                 )
             changes = tuple(diff_extractor.changes)
             if not changes and not output.questions.strip():
@@ -837,12 +872,14 @@ async def run_agent_in_sandbox(
                     ),
                     questions="",
                     cost_eur=cost_eur,
+                    stop_reason=stop_reason,
                 )
             return AgentRunResult(
                 changes=changes,
                 report=output.report,
                 questions=output.questions,
                 cost_eur=cost_eur,
+                stop_reason=stop_reason,
             )
         finally:
             await asyncio.shield(_cancel_agent_session(agent, tracker, result))
@@ -958,6 +995,134 @@ async def run_judge(
                     for f in output.findings
                 ),
                 feedback=output.feedback,
+                cost_eur=cost_eur,
+            )
+        finally:
+            await asyncio.shield(_cancel_agent_session(agent, tracker, result))
+
+
+def build_split_prompt(
+    *,
+    spec_body: str,
+    ticket_id: str,
+    ticket_title: str,
+    ticket_scope: str,
+    ticket_zone: str,
+    ticket_done_when: str,
+    ticket_checks: str,
+    agent_report: str,
+    stop_reason: str,
+) -> str:
+    zone_section = f"Zone: {ticket_zone}\n" if ticket_zone else ""
+    return f"""A coding agent was implementing a ticket but could not finish it.
+Stop reason: {stop_reason}
+
+Spec:
+{spec_body}
+
+Ticket {ticket_id}: {ticket_title}
+Scope: {ticket_scope}
+{zone_section}Checks: {ticket_checks}
+Done when: {ticket_done_when}
+
+Agent's partial report:
+{agent_report}
+
+Decide whether this ticket should be split into smaller sub-tickets.
+Split when the ticket is too large for one agent session (iteration limit)
+or the agent's report indicates substantial work remains.
+
+If splitting, produce 2-3 sub-tickets that are:
+- Sequential: each builds on the previous one
+- Independently completable within ~40 agent turns each
+- Together they cover the original done_when
+- Each has a focused scope (subset of the original scope)
+- suffix must be a single lowercase letter: "a", "b", "c"
+
+If the ticket is reasonably sized and the agent just had a bad session,
+set should_split=false with a reason.
+
+Answer with the TicketSplitOutput JSON:
+should_split = true/false
+reason = why split or not
+sub_tickets = list of {{suffix, title, scope, done_when, requires_new_file}}
+"""
+
+
+async def run_split(
+    spec: Spec,
+    ticket: Ticket,
+    agent_report: str,
+    stop_reason: str,
+    *,
+    usage_reporter: UsageReporter | None = None,
+) -> TicketSplitResult:
+    """Ask an LLM whether to split a ticket into sub-tickets. Single call, no sandbox."""
+    from mistralai import agents
+
+    from .agent_hooks import SessionTracker
+    from .review import REVIEW_MODEL, build_ticket_reviewer
+
+    reporter = usage_reporter or UsageReporter(REVIEW_MODEL)
+    tracker = SessionTracker()
+    agent = build_ticket_reviewer(
+        usage_reporter=reporter.report,
+        session_tracker=tracker,
+        output_model=TicketSplitOutput,
+    )
+    prompt = build_split_prompt(
+        spec_body=spec.body,
+        ticket_id=ticket.id,
+        ticket_title=ticket.title,
+        ticket_scope=ticket.scope,
+        ticket_zone=ticket.zone,
+        ticket_done_when=ticket.done_when,
+        ticket_checks=",".join(ticket.checks) if ticket.checks else "backend",
+        agent_report=agent_report,
+        stop_reason=stop_reason,
+    )
+
+    nonce = _idempotency_nonce()
+    idempotency_key = f"feature-coder-split/{spec.spec_id}/{ticket.id}/{nonce}"
+    result: Any = None
+    with _agent_model_key():
+        try:
+            result = await agent.run(
+                prompt,
+                output_type=TicketSplitOutput,
+                on_event=tracker.on_event,
+                idempotency_key=idempotency_key,
+            )
+            if isinstance(result, (agents.Busy, agents.Running)):
+                raise InfraError("infra: split turn is still running")
+            reporter.validate()
+            cost_eur = reporter.snapshot().cost_eur
+            if isinstance(result, agents.Failed):
+                error = result.error
+                message = f"split agent turn failed: {error.message}"
+                if error.retryable or error.code in _AGENT_INFRA_ERROR_CODES:
+                    return TicketSplitResult(
+                        should_split=False,
+                        reason=message,
+                        cost_eur=cost_eur,
+                    )
+                raise RuntimeError(message)
+            output = getattr(result, "output", None)
+            if not isinstance(output, TicketSplitOutput):
+                raise RuntimeError(f"split agent did not return structured output: {result!r}")
+            return TicketSplitResult(
+                should_split=output.should_split,
+                reason=output.reason,
+                sub_tickets=tuple(
+                    SubTicket(
+                        suffix=st.suffix,
+                        title=st.title,
+                        scope=st.scope,
+                        done_when=st.done_when,
+                        requires_new_file=tuple(st.requires_new_file),
+                    )
+                    for st in output.sub_tickets
+                ),
                 cost_eur=cost_eur,
             )
         finally:

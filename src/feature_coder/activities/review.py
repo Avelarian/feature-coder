@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from ..models import ApproverResult, JudgeResult, ReviewAxisResult, Spec, Ticket, TicketReviewResult
+from ..models import (
+    ApproverResult,
+    JudgeResult,
+    ReviewAxisResult,
+    Spec,
+    Ticket,
+    TicketReviewResult,
+    TicketSplitResult,
+)
 from .heartbeat import heartbeat_activity
 
 
@@ -127,6 +135,39 @@ async def review_tickets_activity(
     return await gitio.run_ticket_review(
         spec=spec,
         tickets_md=tickets_md,
+        usage_reporter=reporter,
+    )
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=10))
+async def split_ticket_activity(
+    spec: Spec,
+    ticket: Ticket,
+    agent_report: str,
+    stop_reason: str,
+    spent_before_eur: float = 0.0,
+) -> TicketSplitResult:
+    from .. import gitio
+    from ..costing import UsageReporter
+    from ..review import REVIEW_MODEL
+    from .heartbeat import emit_heartbeat
+
+    reporter: UsageReporter
+
+    def publish(snapshot: object) -> None:
+        del snapshot
+        emit_heartbeat(reporter.details())
+
+    reporter = UsageReporter(
+        REVIEW_MODEL,
+        spent_before_eur=spent_before_eur,
+        on_report=publish,
+    )
+    return await gitio.run_split(
+        spec,
+        ticket,
+        agent_report,
+        stop_reason,
         usage_reporter=reporter,
     )
 
