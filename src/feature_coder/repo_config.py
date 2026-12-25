@@ -10,8 +10,15 @@ Format supported (sufficient for repo config):
     zone-name:
       - pattern
       - pattern
+  setup:
+    project:
+      - command
+  checks:
+    project:
+      - command
 
-No nested mappings beyond zones.<name>, no multi-line strings, no anchors.
+No nested mappings beyond one level (zones.<name>, setup.<project>,
+checks.<project>), no multi-line strings, no anchors.
 """
 
 from __future__ import annotations
@@ -26,6 +33,8 @@ class RepoConfig:
     deny: tuple[str, ...] = ()
     human_trigger: tuple[str, ...] = ()
     zones: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    setup: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    checks: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def zone_patterns(self, zone_name: str) -> tuple[str, ...]:
         """Return patterns for a zone, or empty tuple if zone is unknown."""
@@ -37,6 +46,14 @@ class RepoConfig:
         for patterns in self.zones.values():
             result.extend(patterns)
         return tuple(result)
+
+    def setup_commands(self, project: str) -> tuple[str, ...]:
+        """Return setup commands for a project, or empty tuple if unknown."""
+        return self.setup.get(project, ())
+
+    def check_commands(self, project: str) -> tuple[str, ...]:
+        """Return check commands for a project, or empty tuple if unknown."""
+        return self.checks.get(project, ())
 
 
 _DEFAULT_DENY: tuple[str, ...] = (
@@ -108,10 +125,14 @@ def parse_repo_config(text: str) -> RepoConfig:
     """Parse .feature-coder.yml content into a RepoConfig."""
     deny: list[str] = []
     human_trigger: list[str] = []
-    zones: dict[str, list[str]] = {}
+    nested: dict[str, dict[str, list[str]]] = {
+        "zones": {},
+        "setup": {},
+        "checks": {},
+    }
 
     current_top_key: str | None = None
-    current_zone: str | None = None
+    current_nested_key: str | None = None
 
     for raw_line in text.splitlines():
         line = _strip_comment(raw_line)
@@ -122,10 +143,12 @@ def parse_repo_config(text: str) -> RepoConfig:
         stripped = line.strip()
 
         if indent == 0:
-            current_zone = None
+            current_nested_key = None
             if stripped.endswith(":"):
                 key = stripped[:-1].strip()
-                if key in ("deny", "human_trigger", "zones"):
+                if key in ("deny", "human_trigger"):
+                    current_top_key = key
+                elif key in nested:
                     current_top_key = key
                 else:
                     current_top_key = None
@@ -146,19 +169,21 @@ def parse_repo_config(text: str) -> RepoConfig:
                         human_trigger.append(value)
             continue
 
-        if current_top_key == "zones":
-            if indent == 2 and stripped.endswith(":") and not stripped.startswith("- "):
-                zone_name = _unquote(stripped[:-1].strip())
-                current_zone = zone_name
-                if zone_name not in zones:
-                    zones[zone_name] = []
-            elif indent >= 4 and stripped.startswith("- ") and current_zone is not None:
-                value = _unquote(stripped[2:].strip())
-                if value:
-                    zones[current_zone].append(value)
+        section = nested[current_top_key]
+        if indent == 2 and stripped.endswith(":") and not stripped.startswith("- "):
+            name = _unquote(stripped[:-1].strip())
+            current_nested_key = name
+            if name not in section:
+                section[name] = []
+        elif indent >= 4 and stripped.startswith("- ") and current_nested_key is not None:
+            value = _unquote(stripped[2:].strip())
+            if value:
+                section[current_nested_key].append(value)
 
     return RepoConfig(
         deny=tuple(deny),
         human_trigger=tuple(human_trigger),
-        zones={name: tuple(patterns) for name, patterns in zones.items()},
+        zones={name: tuple(patterns) for name, patterns in nested["zones"].items()},
+        setup={name: tuple(commands) for name, commands in nested["setup"].items()},
+        checks={name: tuple(commands) for name, commands in nested["checks"].items()},
     )

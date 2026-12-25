@@ -106,7 +106,7 @@ class TestCoderAgent(unittest.TestCase):
             'ln -sf "$(uv python find 3.12.16)" /usr/local/bin/python3',
             SANDBOX_PYTHON_SETUP,
         )
-        self.assertEqual(SANDBOX_SETUP_TIMEOUT_SECONDS, 600)
+        self.assertEqual(SANDBOX_SETUP_TIMEOUT_SECONDS, 900)
         self.assertNotIn("sudo", SANDBOX_PYTHON_SETUP)
         self.assertNotIn("ghcr.io", SANDBOX_PYTHON_SETUP)
         self.assertNotIn("releases.astral.sh", SANDBOX_PYTHON_SETUP)
@@ -165,6 +165,33 @@ class TestCoderAgent(unittest.TestCase):
 
         hooks = agent_class.call_args.kwargs["hooks"]
         self.assertTrue(any(isinstance(hook, UsageMeterHook) for hook in hooks))
+
+    def test_truncation_hook_is_registered(self) -> None:
+        from feature_coder.truncation import ToolResultTruncationHook
+
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent()
+
+        hooks = agent_class.call_args.kwargs["hooks"]
+        self.assertTrue(any(isinstance(hook, ToolResultTruncationHook) for hook in hooks))
+
+    def test_budget_passed_to_usage_meter_hook(self) -> None:
+        from feature_coder.agent_hooks import BudgetTracker
+
+        tracker = BudgetTracker()
+        with (
+            patch("feature_coder.agent.agents.MistralSandbox"),
+            patch("feature_coder.agent.agents.Agent") as agent_class,
+        ):
+            build_coder_agent(budget_eur=0.5, budget_tracker=tracker)
+
+        hooks = agent_class.call_args.kwargs["hooks"]
+        meter = next(h for h in hooks if isinstance(h, UsageMeterHook))
+        self.assertEqual(meter._budget_eur, 0.5)
+        self.assertIs(meter._budget_tracker, tracker)
 
     def test_structured_output_hook_added_when_output_model_provided(self) -> None:
         from pydantic import BaseModel

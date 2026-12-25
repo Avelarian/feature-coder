@@ -91,6 +91,49 @@ deny:
         config = parse_repo_config(text)
         self.assertEqual(config.deny, ("AGENTS.md",))
 
+    def test_parse_setup_and_checks(self) -> None:
+        text = """\
+setup:
+  backend:
+    - cargo fetch
+    - cargo build --workspace
+  frontend:
+    - npm ci
+
+checks:
+  backend:
+    - cargo fmt --check
+    - cargo clippy -- -D warnings
+  frontend:
+    - npx tsc --noEmit
+"""
+        config = parse_repo_config(text)
+
+        self.assertEqual(
+            config.setup_commands("backend"),
+            ("cargo fetch", "cargo build --workspace"),
+        )
+        self.assertEqual(config.setup_commands("frontend"), ("npm ci",))
+        self.assertEqual(config.setup_commands("unknown"), ())
+        self.assertEqual(
+            config.check_commands("backend"),
+            ("cargo fmt --check", "cargo clippy -- -D warnings"),
+        )
+        self.assertEqual(config.check_commands("frontend"), ("npx tsc --noEmit",))
+        self.assertEqual(config.check_commands("unknown"), ())
+
+    def test_parse_quoted_commands(self) -> None:
+        text = """\
+checks:
+  backend:
+    - "cargo test --lib -- --exact 'my test'"
+"""
+        config = parse_repo_config(text)
+        self.assertEqual(
+            config.check_commands("backend"),
+            ("cargo test --lib -- --exact 'my test'",),
+        )
+
     def test_zone_patterns_lookup(self) -> None:
         config = RepoConfig(
             zones={"backend": ("backend/src/**",)},

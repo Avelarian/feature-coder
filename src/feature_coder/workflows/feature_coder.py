@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, TypeVar
 
@@ -60,7 +61,9 @@ from ..models import (
     Ticket,
     TicketResult,
     TicketSplitResult,
+    UsageAccumulator,
     VerifyResult,
+    project_for_ticket,
 )
 from ..repo_config import RepoConfig, default_repo_config, parse_repo_config
 
@@ -139,7 +142,7 @@ class FeatureCoderWorkflow:
     async def run(
         self,
         spec_id: str,
-        cap_eur: float = decisions.DEFAULT_CAP_EUR,
+        cap_eur: float | None = None,
         infra_backoff_base_seconds: int = decisions.INFRA_BACKOFF_BASE_SECONDS,
         max_tickets: int | None = None,
         ci_timeout_seconds: int = decisions.CI_TIMEOUT_SECONDS,
@@ -148,11 +151,13 @@ class FeatureCoderWorkflow:
         auto_merge: bool = False,
         calibration_pr: int | None = None,
         auto_approve_tickets: bool = True,
+        ticket_cap_eur: float = decisions.DEFAULT_TICKET_CAP_EUR,
     ) -> SpecRunResult:
         decisions.validate_max_tickets(max_tickets)
         decisions.validate_ci_timeout_seconds(ci_timeout_seconds)
         if calibration_pr is not None:
-            return await self._run_calibration(spec_id, calibration_pr, cap_eur)
+            calibration_cap = cap_eur if cap_eur is not None else decisions.DEFAULT_CAP_EUR
+            return await self._run_calibration(spec_id, calibration_pr, calibration_cap)
         result = SpecRunResult(spec_id=spec_id, status="completed")
         self._status = "running"
         self._infra_backoff_base_seconds = infra_backoff_base_seconds
@@ -198,6 +203,9 @@ class FeatureCoderWorkflow:
         tickets = parsing.parse_tickets(tickets_md)
         decisions.validate_no_cycles(tickets)
 
+        if cap_eur is None:
+            cap_eur = decisions.default_run_cap_eur(len(tickets), ticket_cap_eur)
+
         done: set[str] = set()
         for candidate in tickets:
             if await self._call(ticket_integrated, spec_branch, spec.spec_id, candidate.id):
@@ -205,14 +213,14 @@ class FeatureCoderWorkflow:
         spent = 0.0
         integrated_this_run = 0
         while result.status == "completed":
-            if decisions.is_capped(spent, cap_eur):
-                result.status = "capped"
-                break
             ticket = decisions.ready_ticket(tickets, done)
             if ticket is None:
                 break
+            if decisions.is_capped(spent, cap_eur):
+                result.status = "capped"
+                break
             outcome: TicketOutcome = await self._run_ticket(
-                spec, ticket, spec_branch, cap_eur, spent
+                spec, ticket, spec_branch, cap_eur, spent, ticket_cap_eur
             )
             spent += outcome["cost"]
             if outcome["status"] == "split" and self._pending_split is not None:
@@ -227,13 +235,12 @@ class FeatureCoderWorkflow:
                 if split_error:
                     result.status = "blocked"
                     result.tickets.append(
-                        TicketResult(
-                            ticket_id=original_id,
+                        replace(
+                            outcome["ticket_result"],
                             status="blocked",
                             attempts=1,
                             commit_sha="",
                             report=f"Split failed: {split_error}",
-                            cost_eur=outcome["cost"],
                         )
                     )
                     break
@@ -267,6 +274,17 @@ class FeatureCoderWorkflow:
 
         result.total_cost_eur = spent
         result.total_scope_drift_count = sum(len(t.scope_drift) for t in result.tickets)
+        calls = [t for t in result.tickets if t.llm_calls > 0]
+        if calls:
+            result.min_input_tokens = min(t.min_input_tokens for t in calls)
+            result.max_input_tokens = max(t.max_input_tokens for t in calls)
+            total_calls = sum(t.llm_calls for t in calls)
+            result.mean_input_tokens = (
+                sum(t.mean_input_tokens * t.llm_calls for t in calls) // total_calls
+            )
+            result.total_llm_calls = total_calls
+        result.total_tokens = sum(t.total_tokens for t in result.tickets)
+        result.context_resets = sum(t.context_resets for t in result.tickets)
 
         verify = VerifyResult(static_ok=True, static_log="", ci_state="", ci_log="")
         if result.status == "completed":
@@ -532,11 +550,15 @@ class FeatureCoderWorkflow:
         spec_branch: str,
         cap_eur: float,
         spent_so_far: float,
+        ticket_cap_eur: float,
     ) -> TicketOutcome:
         zone_patterns: tuple[str, ...] = ()
         if ticket.zone:
             zone_patterns = self._repo_config.zone_patterns(ticket.zone)
         deny_patterns = self._repo_config.deny
+        project = project_for_ticket(ticket)
+        setup_commands = self._repo_config.setup_commands(project)
+        check_commands = self._repo_config.check_commands(project)
         self._ticket_deadline = workflows.workflow.now() + timedelta(
             minutes=decisions.TICKET_TIMEOUT_MINUTES
         )
@@ -544,6 +566,7 @@ class FeatureCoderWorkflow:
         attempts = 0
         fix_report = ""
         cost_state = {"eur": 0.0}
+        usage = UsageAccumulator()
         scope_drift: tuple[str, ...] = ()
         while attempts < decisions.MAX_ATTEMPTS:
             if decisions.is_capped(spent_so_far + cost_state["eur"], cap_eur):
@@ -551,14 +574,38 @@ class FeatureCoderWorkflow:
                 return TicketOutcome(
                     status="capped",
                     cost=cost_state["eur"],
-                    ticket_result=TicketResult(
-                        ticket_id=ticket.id,
-                        status="blocked",
-                        attempts=attempts,
-                        commit_sha="",
-                        report="cost cap reached",
-                        cost_eur=cost_state["eur"],
-                        scope_drift=scope_drift,
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="blocked",
+                            attempts=attempts,
+                            commit_sha="",
+                            report="cost cap reached",
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
+                        ),
+                        **usage.fields(),
+                    ),
+                )
+            if cost_state["eur"] >= ticket_cap_eur:
+                self._ticket_deadline = None
+                return TicketOutcome(
+                    status="capped",
+                    cost=cost_state["eur"],
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="blocked",
+                            attempts=attempts,
+                            commit_sha="",
+                            report=(
+                                f"per-ticket budget of EUR {ticket_cap_eur:.2f} exhausted "
+                                f"(spent EUR {cost_state['eur']:.3f})"
+                            ),
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
+                        ),
+                        **usage.fields(),
                     ),
                 )
             requested_attempt = attempts + 1
@@ -581,17 +628,20 @@ class FeatureCoderWorkflow:
                 return TicketOutcome(
                     status="blocked",
                     cost=cost_state["eur"],
-                    ticket_result=TicketResult(
-                        ticket_id=ticket.id,
-                        status="blocked",
-                        attempts=attempts,
-                        commit_sha="",
-                        report=(
-                            f"prepared branch {branch} exceeds the "
-                            f"{decisions.MAX_ATTEMPTS}-attempt limit; no agent run started"
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="blocked",
+                            attempts=attempts,
+                            commit_sha="",
+                            report=(
+                                f"prepared branch {branch} exceeds the "
+                                f"{decisions.MAX_ATTEMPTS}-attempt limit; no agent run started"
+                            ),
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
                         ),
-                        cost_eur=cost_state["eur"],
-                        scope_drift=scope_drift,
+                        **usage.fields(),
                     ),
                 )
 
@@ -603,6 +653,7 @@ class FeatureCoderWorkflow:
                 attempt: int = attempt,
                 fix_report: str = fix_report,
             ) -> tuple[Any, ...]:
+                remaining_budget = max(0.0, ticket_cap_eur - cost_state["eur"])
                 return (
                     spec,
                     ticket,
@@ -613,6 +664,9 @@ class FeatureCoderWorkflow:
                     spent_so_far + cost_state["eur"],
                     zone_patterns,
                     deny_patterns,
+                    setup_commands,
+                    check_commands,
+                    remaining_budget,
                 )
 
             def recover_agent_cost(error: BaseException) -> None:
@@ -645,18 +699,44 @@ class FeatureCoderWorkflow:
                 return TicketOutcome(
                     status="capped",
                     cost=cost_state["eur"],
-                    ticket_result=TicketResult(
-                        ticket_id=ticket.id,
-                        status="blocked",
-                        attempts=attempts,
-                        commit_sha="",
-                        report="cost cap reached",
-                        cost_eur=cost_state["eur"],
-                        scope_drift=scope_drift,
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="blocked",
+                            attempts=attempts,
+                            commit_sha="",
+                            report="cost cap reached",
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
+                        ),
+                        **usage.fields(),
                     ),
                 )
             attempts = attempt
             cost_state["eur"] += run.cost_eur
+            usage.add(run)
+
+            if run.stop_reason == "budget_exhausted":
+                self._ticket_deadline = None
+                return TicketOutcome(
+                    status="capped",
+                    cost=cost_state["eur"],
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="blocked",
+                            attempts=attempts,
+                            commit_sha="",
+                            report=(
+                                f"per-ticket budget of EUR {ticket_cap_eur:.2f} exhausted "
+                                f"mid-run.\n\n{run.report}"
+                            ),
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
+                        ),
+                        **usage.fields(),
+                    ),
+                )
 
             # Auto-split: detect when a ticket is too large for one session
             split_trigger = run.stop_reason == "iteration_limit" or _report_signals_too_large(
@@ -679,17 +759,20 @@ class FeatureCoderWorkflow:
                     return TicketOutcome(
                         status="split",
                         cost=cost_state["eur"],
-                        ticket_result=TicketResult(
-                            ticket_id=ticket.id,
-                            status="split",
-                            attempts=attempts,
-                            commit_sha="",
-                            report=(
-                                f"Ticket split into {len(split_result.sub_tickets)} sub-tickets: "
-                                f"{split_result.reason}"
+                        ticket_result=replace(
+                            TicketResult(
+                                ticket_id=ticket.id,
+                                status="split",
+                                attempts=attempts,
+                                commit_sha="",
+                                report=(
+                                    f"Ticket split into {len(split_result.sub_tickets)} "
+                                    f"sub-tickets: {split_result.reason}"
+                                ),
+                                cost_eur=cost_state["eur"],
+                                scope_drift=scope_drift,
                             ),
-                            cost_eur=cost_state["eur"],
-                            scope_drift=scope_drift,
+                            **usage.fields(),
                         ),
                     )
                 # Split declined — continue with normal flow (fix mode on next attempt)
@@ -773,14 +856,17 @@ class FeatureCoderWorkflow:
                     return TicketOutcome(
                         status="capped",
                         cost=cost_state["eur"],
-                        ticket_result=TicketResult(
-                            ticket_id=ticket.id,
-                            status="blocked",
-                            attempts=attempts,
-                            commit_sha=written_sha,
-                            report="cost cap reached after judge",
-                            cost_eur=cost_state["eur"],
-                            scope_drift=scope_drift,
+                        ticket_result=replace(
+                            TicketResult(
+                                ticket_id=ticket.id,
+                                status="blocked",
+                                attempts=attempts,
+                                commit_sha=written_sha,
+                                report="cost cap reached after judge",
+                                cost_eur=cost_state["eur"],
+                                scope_drift=scope_drift,
+                            ),
+                            **usage.fields(),
                         ),
                     )
 
@@ -801,19 +887,22 @@ class FeatureCoderWorkflow:
                 return TicketOutcome(
                     status="questions_raised",
                     cost=cost_state["eur"],
-                    ticket_result=TicketResult(
-                        ticket_id=ticket.id,
-                        status="questions_raised",
-                        attempts=attempts,
-                        commit_sha=written_sha,
-                        report=self._report(
-                            "Agent raised spec questions. Workflow ended. "
-                            f"Answer specs/{spec.spec_id}/questions.md and re-run.",
-                            run.report,
-                            run.questions,
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="questions_raised",
+                            attempts=attempts,
+                            commit_sha=written_sha,
+                            report=self._report(
+                                "Agent raised spec questions. Workflow ended. "
+                                f"Answer specs/{spec.spec_id}/questions.md and re-run.",
+                                run.report,
+                                run.questions,
+                            ),
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
                         ),
-                        cost_eur=cost_state["eur"],
-                        scope_drift=scope_drift,
+                        **usage.fields(),
                     ),
                 )
             action = decisions.next_action(ok, attempts)
@@ -829,35 +918,41 @@ class FeatureCoderWorkflow:
                     return TicketOutcome(
                         status="integration_diverged",
                         cost=cost_state["eur"],
-                        ticket_result=TicketResult(
-                            ticket_id=ticket.id,
-                            status="integration_diverged",
-                            attempts=attempt - 1,
-                            commit_sha=written_sha,
-                            report=self._report(
-                                f"integration_diverged: target {spec_branch} is "
-                                f"{divergence.target_sha}; source {branch} is "
-                                f"{divergence.source_sha}. The green branch is preserved; "
-                                "automated merging is out of scope.",
-                                divergence.message,
-                                run.report,
-                                check.log,
+                        ticket_result=replace(
+                            TicketResult(
+                                ticket_id=ticket.id,
+                                status="integration_diverged",
+                                attempts=attempt - 1,
+                                commit_sha=written_sha,
+                                report=self._report(
+                                    f"integration_diverged: target {spec_branch} is "
+                                    f"{divergence.target_sha}; source {branch} is "
+                                    f"{divergence.source_sha}. The green branch is preserved; "
+                                    "automated merging is out of scope.",
+                                    divergence.message,
+                                    run.report,
+                                    check.log,
+                                ),
+                                cost_eur=cost_state["eur"],
+                                scope_drift=scope_drift,
                             ),
-                            cost_eur=cost_state["eur"],
-                            scope_drift=scope_drift,
+                            **usage.fields(),
                         ),
                     )
                 return TicketOutcome(
                     status="green",
                     cost=cost_state["eur"],
-                    ticket_result=TicketResult(
-                        ticket_id=ticket.id,
-                        status="green",
-                        attempts=attempts,
-                        commit_sha=written_sha,
-                        report=self._report(run.report, check.log),
-                        cost_eur=cost_state["eur"],
-                        scope_drift=scope_drift,
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="green",
+                            attempts=attempts,
+                            commit_sha=written_sha,
+                            report=self._report(run.report, check.log),
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
+                        ),
+                        **usage.fields(),
                     ),
                 )
             if action == "blocked":
@@ -865,18 +960,21 @@ class FeatureCoderWorkflow:
                 return TicketOutcome(
                     status="blocked",
                     cost=cost_state["eur"],
-                    ticket_result=TicketResult(
-                        ticket_id=ticket.id,
-                        status="blocked",
-                        attempts=attempts,
-                        commit_sha=written_sha,
-                        report=self._report(
-                            f"CI {check.state} "
-                            f"({decisions.check_outcome(check.state)}): {check.log}",
-                            run.report,
+                    ticket_result=replace(
+                        TicketResult(
+                            ticket_id=ticket.id,
+                            status="blocked",
+                            attempts=attempts,
+                            commit_sha=written_sha,
+                            report=self._report(
+                                f"CI {check.state} "
+                                f"({decisions.check_outcome(check.state)}): {check.log}",
+                                run.report,
+                            ),
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
                         ),
-                        cost_eur=cost_state["eur"],
-                        scope_drift=scope_drift,
+                        **usage.fields(),
                     ),
                 )
             if check.state == "red":

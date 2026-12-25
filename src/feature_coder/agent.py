@@ -9,6 +9,7 @@ from mistralai import agents
 from pydantic import BaseModel
 
 from .agent_hooks import (
+    BudgetTracker,
     SessionTracker,
     SessionTrackerHook,
     ToolCallTracker,
@@ -17,15 +18,16 @@ from .agent_hooks import (
     make_structured_output_hook,
 )
 from .costing import UsageSnapshot, price_for_model
-from .models import Ticket
+from .models import project_for_ticket as project_for_ticket
 from .sandbox_diff import SandboxDiffExtractor, SandboxDiffExtractorHook
+from .truncation import ToolResultTruncationHook
 from .zone_guardrail import ZoneGuardrail
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
-CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "100"))
+CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "40"))
 DEFAULT_BACKEND_SANDBOX_IMAGE = "docker.io/library/rust:1-bookworm"
 DEFAULT_FRONTEND_SANDBOX_IMAGE = "docker.io/library/node:22-bookworm"
-SANDBOX_SETUP_TIMEOUT_SECONDS = 600
+SANDBOX_SETUP_TIMEOUT_SECONDS = 900
 SANDBOX_PYTHON_SETUP = (
     "set -e\n"
     "if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then\n"
@@ -60,6 +62,13 @@ Repo conventions:
 - Files outside your zone are blocked at write time — you will get a "path denied" error.
 - If you need to edit a file outside your ticket's scope but inside the zone, go ahead;
   it will be reported as scope drift, not blocked.
+
+Be economical with tool calls; every result stays in your context:
+- Use grep/head/tail to inspect large files instead of reading them whole.
+- Prefer the repo's fc-check wrapper (when mentioned in your task) over raw
+  build/test commands; it prints a short summary and saves full logs to a file.
+- Do not re-read files you already read this session.
+- Do not paste file contents into your answers.
 """
 
 FIX_MODE_INSTRUCTIONS = """
@@ -67,12 +76,6 @@ A previous attempt failed the slice checks (cargo fmt/clippy/test or protected
 paths). Read the failure report in the prompt, fix the root cause with a failing
 test first, and edit the files in place.
 """
-
-
-def project_for_ticket(ticket: Ticket) -> str:
-    if ticket.checks is not None and "frontend" in ticket.checks:
-        return "frontend"
-    return "backend"
 
 
 def _image_for_project(project: str) -> str:
@@ -97,6 +100,8 @@ def build_coder_agent(
     output_model: type[BaseModel] | None = None,
     zone_patterns: tuple[str, ...] = (),
     deny_patterns: tuple[str, ...] = (),
+    budget_eur: float | None = None,
+    budget_tracker: BudgetTracker | None = None,
 ) -> agents.Agent:
     price_for_model(CODER_MODEL)
     tracker = session_tracker or SessionTracker()
@@ -112,9 +117,12 @@ def build_coder_agent(
         UsageMeterHook(
             model=CODER_MODEL,
             reporter=usage_reporter or _ignore_usage,
+            budget_eur=budget_eur,
+            budget_tracker=budget_tracker,
         ),
         SessionTrackerHook(tracker),
         ToolLoggingHook(ToolCallTracker()),
+        ToolResultTruncationHook(),
     ]
     if diff_extractor is not None:
         hooks.append(SandboxDiffExtractorHook(diff_extractor))

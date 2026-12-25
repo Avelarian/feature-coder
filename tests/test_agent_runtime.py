@@ -53,6 +53,7 @@ async def call_runtime(
     idempotency_generation: int = 0,
     usage_reporter: UsageReporter | None = None,
     extractor: SandboxDiffExtractor | None = None,
+    **kwargs: Any,
 ) -> tuple[AgentRunResult, MagicMock]:
     ext = extractor or make_extractor()
     with (
@@ -77,6 +78,7 @@ async def call_runtime(
             "previous report" if attempt > 1 else "",
             idempotency_generation,
             usage_reporter=usage_reporter,
+            **kwargs,
         )
     return result, builder
 
@@ -124,7 +126,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         prompt = agent.run.await_args.args[0]
         self.assertIn("Do not commit or push", prompt)
         self.assertIn("Edit files in place", prompt)
-        self.assertIn("no Postgres", prompt)
+        self.assertIn("pre-installed by the sandbox setup", prompt)
         self.assertIn("CI judges", prompt)
         self.assertIn("infrastructure_error", prompt)
         self.assertIn("questions is only for spec ambiguities", prompt)
@@ -132,6 +134,51 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("full UTF-8 content", prompt)
         agent.session.assert_called_once_with("session-1")
         session.cancel.assert_awaited_once_with()
+
+    async def test_setup_commands_and_fc_check_installed_in_setup_script(self) -> None:
+        import base64
+
+        output = CoderOutput(report="implemented", questions="")
+        agent, _session = make_agent(output)
+
+        _result, builder = await call_runtime(
+            agent,
+            setup_commands=("cargo fetch", "cargo build --workspace"),
+            check_commands=("cargo fmt --check", "cargo test --lib"),
+            budget_eur=0.6,
+        )
+
+        builder_kwargs = builder.call_args.kwargs
+        setup = builder_kwargs["setup_script"]
+        self.assertIn("cargo fetch\n", setup)
+        self.assertIn("cargo build --workspace\n", setup)
+        self.assertIn("/usr/local/bin/fc-check", setup)
+        self.assertIn("chmod +x /usr/local/bin/fc-check", setup)
+        # The fc-check script is base64-embedded; decode and verify content.
+        encoded = next(
+            line.split("echo ")[1].split(" ")[0]
+            for line in setup.splitlines()
+            if "base64 -d > /usr/local/bin/fc-check" in line
+        )
+        script = base64.b64decode(encoded).decode("utf-8")
+        self.assertIn("cargo fmt --check", script)
+        self.assertIn("cargo test --lib", script)
+        # Prompt mentions fc-check; budget flows to the agent builder.
+        prompt = agent.run.await_args.args[0]
+        self.assertIn("fc-check backend", prompt)
+        self.assertEqual(builder_kwargs["budget_eur"], 0.6)
+        self.assertIsNotNone(builder_kwargs["budget_tracker"])
+
+    async def test_no_fc_check_without_check_commands(self) -> None:
+        output = CoderOutput(report="implemented", questions="")
+        agent, _session = make_agent(output)
+
+        _result, builder = await call_runtime(agent)
+
+        setup = builder.call_args.kwargs["setup_script"]
+        self.assertNotIn("fc-check", setup)
+        prompt = agent.run.await_args.args[0]
+        self.assertNotIn("fc-check", prompt)
 
     async def test_hook_usage_determines_result_cost(self) -> None:
         output = CoderOutput(report="implemented")

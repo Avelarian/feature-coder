@@ -3,6 +3,7 @@ import unittest
 from feature_coder.decisions import (
     MAX_ATTEMPTS,
     check_outcome,
+    default_run_cap_eur,
     evaluate_checks,
     infra_backoff_seconds,
     is_capped,
@@ -28,6 +29,11 @@ class TestCap(unittest.TestCase):
 
     def test_capped_above(self) -> None:
         self.assertTrue(is_capped(5.0, 2.0))
+
+    def test_default_run_cap_formula(self) -> None:
+        self.assertAlmostEqual(default_run_cap_eur(6, 0.60), 4.32)
+        self.assertAlmostEqual(default_run_cap_eur(2, 0.5), 1.2)
+        self.assertAlmostEqual(default_run_cap_eur(0, 0.60), 0.0)
 
 
 class TestNextAction(unittest.TestCase):

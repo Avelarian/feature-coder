@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 
 import mistralai.workflows as workflows
@@ -27,6 +28,9 @@ async def run_ticket(
     spent_before_eur: float = 0.0,
     zone_patterns: tuple[str, ...] = (),
     deny_patterns: tuple[str, ...] = (),
+    setup_commands: tuple[str, ...] = (),
+    check_commands: tuple[str, ...] = (),
+    budget_eur: float | None = None,
 ) -> AgentRunResult:
     from .. import gitio
     from ..agent import CODER_MODEL
@@ -42,7 +46,7 @@ async def run_ticket(
         spent_before_eur=spent_before_eur,
         on_report=publish,
     )
-    return await heartbeat_await(
+    result = await heartbeat_await(
         gitio.run_agent_in_sandbox(
             spec,
             ticket,
@@ -53,6 +57,18 @@ async def run_ticket(
             usage_reporter=reporter,
             zone_patterns=zone_patterns,
             deny_patterns=deny_patterns,
+            setup_commands=setup_commands,
+            check_commands=check_commands,
+            budget_eur=budget_eur,
         ),
         reporter.details,
+    )
+    snapshot = reporter.snapshot()
+    return replace(
+        result,
+        min_input_tokens=snapshot.min_input_tokens,
+        max_input_tokens=snapshot.max_input_tokens,
+        mean_input_tokens=snapshot.mean_input_tokens,
+        total_tokens=snapshot.total_tokens,
+        llm_calls=snapshot.llm_calls,
     )

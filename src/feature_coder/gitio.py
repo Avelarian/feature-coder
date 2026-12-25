@@ -756,6 +756,9 @@ async def run_agent_in_sandbox(
     usage_reporter: UsageReporter | None = None,
     zone_patterns: tuple[str, ...] = (),
     deny_patterns: tuple[str, ...] = (),
+    setup_commands: tuple[str, ...] = (),
+    check_commands: tuple[str, ...] = (),
+    budget_eur: float | None = None,
 ) -> AgentRunResult:
     """Run the coder agent in a fresh MistralSandbox seeded with the branch.
 
@@ -766,7 +769,8 @@ async def run_agent_in_sandbox(
     from mistralai import agents
 
     from .agent import CODER_MAX_TURNS, CODER_MODEL, build_coder_agent, project_for_ticket
-    from .agent_hooks import SessionTracker
+    from .agent_hooks import BudgetTracker, SessionTracker
+    from .fc_check import FC_CHECK_PATH, render_fc_check_script
     from .sandbox_diff import SandboxDiffExtractor
 
     project = project_for_ticket(ticket)
@@ -778,9 +782,17 @@ async def run_agent_in_sandbox(
         f"{_repo_url()} /workspace/fambank\n"
         "cd /workspace/fambank\n"
     )
+    for command in setup_commands:
+        setup += f"{command}\n"
+    if check_commands:
+        script = render_fc_check_script(project, check_commands)
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        setup += f"echo {encoded} | base64 -d > {FC_CHECK_PATH}\n"
+        setup += f"chmod +x {FC_CHECK_PATH}\n"
     reporter = usage_reporter or UsageReporter(CODER_MODEL)
     tracker = SessionTracker()
     diff_extractor = SandboxDiffExtractor()
+    budget_tracker = BudgetTracker()
     agent = build_coder_agent(
         fix_mode=attempt > 1,
         setup_script=setup,
@@ -791,8 +803,12 @@ async def run_agent_in_sandbox(
         output_model=CoderOutput,
         zone_patterns=zone_patterns,
         deny_patterns=deny_patterns,
+        budget_eur=budget_eur,
+        budget_tracker=budget_tracker,
     )
-    prompt = _coder_prompt(spec, ticket, branch, attempt, fix_report)
+    prompt = _coder_prompt(
+        spec, ticket, branch, attempt, fix_report, fc_check=project if check_commands else None
+    )
 
     idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
     if idempotency_generation:
@@ -842,6 +858,20 @@ async def run_agent_in_sandbox(
                         cost_eur=cost_eur,
                         stop_reason=stop_reason,
                     )
+                if budget_tracker.exceeded:
+                    changes = tuple(diff_extractor.changes)
+                    partial_text = str(getattr(result, "text", "") or "")
+                    return AgentRunResult(
+                        changes=changes,
+                        report=(
+                            f"{budget_tracker.reason}\n\n"
+                            f"Partial progress:\n{partial_text}\n\n"
+                            f"Files modified so far: {[c.path for c in changes]}"
+                        ),
+                        questions="",
+                        cost_eur=cost_eur,
+                        stop_reason="budget_exhausted",
+                    )
                 raise RuntimeError(f"coder agent did not return structured output: {result!r}")
             if output.infrastructure_error.strip():
                 return AgentRunResult(
@@ -885,7 +915,14 @@ async def run_agent_in_sandbox(
             await asyncio.shield(_cancel_agent_session(agent, tracker, result))
 
 
-def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_report: str) -> str:
+def _coder_prompt(
+    spec: Spec,
+    ticket: Ticket,
+    branch: str,
+    attempt: int,
+    fix_report: str,
+    fc_check: str | None = None,
+) -> str:
     fix_section = (
         f"\n## Fix mode (attempt {attempt})\nA previous attempt failed slice checks. "
         f"Fix it. Previous report:\n{fix_report}\n"
@@ -893,6 +930,13 @@ def _coder_prompt(spec: Spec, ticket: Ticket, branch: str, attempt: int, fix_rep
         else ""
     )
     done_section = f"Done when: {ticket.done_when}\n" if ticket.done_when else ""
+    fc_check_section = (
+        f"- Run `fc-check {fc_check}` to run the repo's checks for this project. "
+        f"It prints a short summary (pass/fail per step plus failure lines); the full "
+        f"log is saved at /tmp/fc-check/{fc_check}.log — grep it for details.\n"
+        if fc_check
+        else ""
+    )
     return f"""You are implementing one ticket of spec {spec.spec_id} in the fambank repo.
 
 Spec:
@@ -906,7 +950,8 @@ Rules:
 - TDD: write a failing test first, then make it pass, then refactor.
 - Never modify protected paths: {", ".join(PROTECTED_PATHS)}.
 - Do not commit or push. Edit files in place; the worker reads changes from the sandbox.
-- The sandbox has no Postgres. Run available formatting, linting, and database-free tests;
+- Dependencies and build tools are pre-installed by the sandbox setup.
+{fc_check_section}- Some checks may require services absent from the sandbox;
   CI judges the full required suite.
 - questions is only for spec ambiguities. For sandbox or tool infrastructure failures,
   use infrastructure_error instead of questions; never add questions.md to the changes.

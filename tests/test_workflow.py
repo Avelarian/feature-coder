@@ -132,6 +132,8 @@ class FakeBackend:
         runs_plan: list[list[CheckRun]] | None = None,
         run_infra_plan: list[Exception] | None = None,
         agent_infra_plan: list[str] | None = None,
+        stop_reason_plan: list[str] | None = None,
+        repo_config_text: str = "",
         token_error: Exception | None = None,
         prepared_branch: PreparedBranch | None = None,
         diverged: IntegrationDiverged | None = None,
@@ -147,6 +149,9 @@ class FakeBackend:
         self.runs_plan = runs_plan
         self.run_infra_plan = list(run_infra_plan or [])
         self.agent_infra_plan = list(agent_infra_plan or [])
+        self.stop_reason_plan = list(stop_reason_plan or [])
+        self._stop_reason_idx = 0
+        self.repo_config_text = repo_config_text
         self.token_error = token_error
         self.prepared_branch = prepared_branch
         self.diverged = diverged
@@ -172,6 +177,9 @@ class FakeBackend:
         self._judge_idx = 0
         self.run_generations: list[tuple[str, int]] = []
         self.run_spent: list[float] = []
+        self.run_budgets: list[float | None] = []
+        self.run_setup_commands: list[tuple[str, ...]] = []
+        self.run_check_commands: list[tuple[str, ...]] = []
         self.infra_failed = asyncio.Event()
 
     def next_check(self) -> bool:
@@ -239,10 +247,16 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         spent_before_eur: float = 0.0,
         zone_patterns: tuple[str, ...] = (),
         deny_patterns: tuple[str, ...] = (),
+        setup_commands: tuple[str, ...] = (),
+        check_commands: tuple[str, ...] = (),
+        budget_eur: float | None = None,
     ) -> AgentRunResult:
         backend.calls.append(f"run_ticket:{ticket.id}:a{attempt}")
         backend.run_generations.append((ticket.id, idempotency_generation))
         backend.run_spent.append(spent_before_eur)
+        backend.run_budgets.append(budget_eur)
+        backend.run_setup_commands.append(setup_commands)
+        backend.run_check_commands.append(check_commands)
         if backend._run_infra_idx < len(backend.run_infra_plan):
             error = backend.run_infra_plan[backend._run_infra_idx]
             backend._run_infra_idx += 1
@@ -261,11 +275,21 @@ def make_activities(backend: FakeBackend) -> list[Any]:
                 cost_eur=backend.cost,
                 infrastructure_error=message,
             )
+        stop_reason = ""
+        if backend._stop_reason_idx < len(backend.stop_reason_plan):
+            stop_reason = backend.stop_reason_plan[backend._stop_reason_idx]
+            backend._stop_reason_idx += 1
         return AgentRunResult(
             changes=(FileChange(path=f"src/{ticket.id}.rs", content="code"),),
             report="did the thing",
             questions=backend.questions if (attempt == 1 and ticket.id == "T1") else "",
             cost_eur=backend.cost,
+            stop_reason=stop_reason,
+            min_input_tokens=100,
+            max_input_tokens=300,
+            mean_input_tokens=200,
+            total_tokens=5000,
+            llm_calls=2,
         )
 
     @act
@@ -285,7 +309,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
 
     @act
     async def load_repo_config_activity(branch: str) -> str:
-        return ""
+        return backend.repo_config_text
 
     @act
     async def split_ticket_activity(
@@ -558,7 +582,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         self,
         backend: FakeBackend,
         workflow_id: str,
-        cap_eur: float = 2.0,
+        cap_eur: float | None = 2.0,
         max_tickets: int | None = None,
         infra_backoff_base_seconds: int | None = None,
         ci_timeout_seconds: int | None = None,
@@ -566,6 +590,7 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         calibration_pr: int | None = None,
         auto_approve_tickets: bool = False,
         signal_after_start: Any = None,
+        ticket_cap_eur: float | None = None,
     ) -> SpecRunResult:
         env = await WorkflowEnvironment.start_time_skipping()
         try:
@@ -583,7 +608,11 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
                         workflow_runner=runner,
                     ):
                         wf_cls: Any = prepared[0]
-                        input_data: dict[str, Any] = {"spec_id": "001", "cap_eur": cap_eur}
+                        input_data: dict[str, Any] = {"spec_id": "001"}
+                        if cap_eur is not None:
+                            input_data["cap_eur"] = cap_eur
+                        if ticket_cap_eur is not None:
+                            input_data["ticket_cap_eur"] = ticket_cap_eur
                         if max_tickets is not None:
                             input_data["max_tickets"] = max_tickets
                         if infra_backoff_base_seconds is not None:
@@ -626,6 +655,12 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
             pr_url=raw.get("pr_url", ""),
             tickets=[TicketResult(**t) for t in raw.get("tickets", [])],
             total_cost_eur=raw.get("total_cost_eur", 0.0),
+            total_tokens=raw.get("total_tokens", 0),
+            min_input_tokens=raw.get("min_input_tokens", 0),
+            max_input_tokens=raw.get("max_input_tokens", 0),
+            mean_input_tokens=raw.get("mean_input_tokens", 0),
+            total_llm_calls=raw.get("total_llm_calls", 0),
+            context_resets=raw.get("context_resets", 0),
             calibration_standards_json=raw.get("calibration_standards_json", ""),
             calibration_spec_review_json=raw.get("calibration_spec_review_json", ""),
             calibration_danger_rating_json=raw.get("calibration_danger_rating_json", ""),
@@ -1230,6 +1265,141 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.status, "capped")
         self.assertGreaterEqual(result.total_cost_eur, 2.0)
+
+    async def test_per_ticket_budget_caps_before_retry(self) -> None:
+        backend = FakeBackend(cost=0.5, check_plan=["red"])
+        result = await self._run_workflow(
+            backend,
+            "wf-ticket-cap",
+            cap_eur=10.0,
+            ticket_cap_eur=0.3,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "capped")
+        self.assertEqual(len(result.tickets), 1)
+        ticket = result.tickets[0]
+        self.assertEqual(ticket.status, "blocked")
+        self.assertIn("per-ticket budget", ticket.report)
+        self.assertEqual(ticket.attempts, 1)
+        ticket_runs = [c for c in backend.calls if c.startswith("run_ticket:")]
+        self.assertEqual(len(ticket_runs), 1)
+
+    async def test_budget_exhausted_stop_reason_caps_ticket(self) -> None:
+        backend = FakeBackend(cost=0.1, stop_reason_plan=["budget_exhausted"])
+        result = await self._run_workflow(
+            backend,
+            "wf-budget-exhausted",
+            cap_eur=10.0,
+            ticket_cap_eur=0.6,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "capped")
+        self.assertEqual(len(result.tickets), 1)
+        ticket = result.tickets[0]
+        self.assertEqual(ticket.status, "blocked")
+        self.assertIn("per-ticket budget", ticket.report)
+
+    async def test_default_run_cap_computed_from_ticket_count(self) -> None:
+        # 2 tickets x 0.5 EUR x 1.2 overhead = 1.2 EUR computed run cap.
+        # T1 goes green (0.7), T2's spend (1.4 total) crosses the computed cap.
+        backend = FakeBackend(cost=0.7)
+        result = await self._run_workflow(
+            backend,
+            "wf-default-cap",
+            cap_eur=None,
+            ticket_cap_eur=0.5,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "capped")
+        self.assertEqual(result.tickets[0].status, "green")
+        self.assertAlmostEqual(result.total_cost_eur, 1.4)
+
+    async def test_explicit_cap_overrides_computed_default(self) -> None:
+        # Same spend as the computed-default test, but an explicit cap of 2.0
+        # lets both tickets go green.
+        backend = FakeBackend(cost=0.7)
+        result = await self._run_workflow(
+            backend,
+            "wf-explicit-cap",
+            cap_eur=2.0,
+            ticket_cap_eur=0.5,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual([t.status for t in result.tickets], ["green", "green"])
+
+    async def test_default_run_cap_stops_mid_run(self) -> None:
+        # Computed cap 1.2 EUR; T1 green (0.7), T2 fails CI (1.4 total) and
+        # the retry is blocked by the run cap.
+        backend = FakeBackend(cost=0.7, check_plan=["green", "red"])
+        result = await self._run_workflow(
+            backend,
+            "wf-default-cap-stop",
+            cap_eur=None,
+            ticket_cap_eur=0.5,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "capped")
+
+    async def test_usage_stats_aggregated(self) -> None:
+        backend = FakeBackend()
+        result = await self._run_workflow(
+            backend,
+            "wf-usage-stats",
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(result.tickets), 2)
+        for ticket in result.tickets:
+            self.assertEqual(ticket.min_input_tokens, 100)
+            self.assertEqual(ticket.max_input_tokens, 300)
+            self.assertEqual(ticket.mean_input_tokens, 200)
+            self.assertEqual(ticket.total_tokens, 5000)
+            self.assertEqual(ticket.llm_calls, 2)
+            self.assertEqual(ticket.context_resets, 0)
+        self.assertEqual(result.min_input_tokens, 100)
+        self.assertEqual(result.max_input_tokens, 300)
+        self.assertEqual(result.mean_input_tokens, 200)
+        self.assertEqual(result.total_tokens, 10_000)
+        self.assertEqual(result.total_llm_calls, 4)
+        self.assertEqual(result.context_resets, 0)
+
+    async def test_setup_and_check_commands_flow_from_repo_config(self) -> None:
+        repo_config = """\
+setup:
+  backend:
+    - cargo fetch
+checks:
+  backend:
+    - cargo fmt --check
+"""
+        backend = FakeBackend(repo_config_text=repo_config)
+        result = await self._run_workflow(
+            backend,
+            "wf-repo-config-commands",
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertTrue(len(backend.run_setup_commands) > 0)
+        for commands in backend.run_setup_commands:
+            self.assertEqual(commands, ("cargo fetch",))
+        for commands in backend.run_check_commands:
+            self.assertEqual(commands, ("cargo fmt --check",))
+
+    async def test_remaining_budget_passed_to_agent_run(self) -> None:
+        backend = FakeBackend(cost=0.1)
+        result = await self._run_workflow(
+            backend,
+            "wf-remaining-budget",
+            cap_eur=10.0,
+            ticket_cap_eur=0.6,
+            signal_after_start=lambda h: h.signal("tickets_approved"),
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertTrue(len(backend.run_budgets) > 0)
+        first_budget = backend.run_budgets[0]
+        assert first_budget is not None
+        self.assertAlmostEqual(first_budget, 0.6)
 
     async def test_resume_skips_integrated_tickets(self) -> None:
         backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
