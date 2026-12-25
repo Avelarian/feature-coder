@@ -15,7 +15,7 @@ from pydantic import PrivateAttr
 
 from .models import FileChange
 
-_GIT_STATUS_CMD = "git status --porcelain -z"
+_GIT_STATUS_CMD = "git status --porcelain -z -uall"
 _DEFAULT_WORKSPACE = "/workspace/fambank"
 _MAX_FILE_BYTES = 10 * 1024 * 1024
 

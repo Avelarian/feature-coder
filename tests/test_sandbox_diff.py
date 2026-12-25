@@ -145,6 +145,39 @@ class TestSandboxDiffExtractorHook(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ext.changes[0].path, "new.rs")
         self.assertEqual(ext.changes[0].content, "fn main() {}")
 
+    async def test_status_command_expands_untracked_directories(self) -> None:
+        """Regression: git status without -uall reports new directories as a
+        single '?? dir/' entry, and read_file on it fails with
+        IsADirectoryError — wasting a whole agent run on infra retry."""
+        from feature_coder.sandbox_diff import _GIT_STATUS_CMD
+
+        self.assertIn("-uall", _GIT_STATUS_CMD)
+
+    async def test_extracts_files_inside_new_directory(self) -> None:
+        """With -uall, files inside a brand-new directory are listed
+        individually and extracted (production incident: frontend
+        src/app/categories/ creation)."""
+        ext = SandboxDiffExtractor()
+        hook = SandboxDiffExtractorHook(ext)
+        git_output = (
+            b"?? frontend/src/app/categories/categories.ts\x00"
+            b"?? frontend/src/app/categories/categories.html\x00"
+            b"?? frontend/src/app/categories/category.service.ts\x00"
+        )
+        files = {
+            "frontend/src/app/categories/categories.ts": b"// component",
+            "frontend/src/app/categories/categories.html": b"<div></div>",
+            "frontend/src/app/categories/category.service.ts": b"// service",
+        }
+        ctx = self._make_ctx(git_output, files)
+        await hook.post_agent_turn(ctx, MagicMock())
+        self.assertTrue(ext.extracted)
+        self.assertIsNone(ext.error)
+        self.assertEqual(len(ext.changes), 3)
+        paths = {c.path for c in ext.changes}
+        self.assertIn("frontend/src/app/categories/categories.ts", paths)
+        self.assertIn("frontend/src/app/categories/category.service.ts", paths)
+
     async def test_extracts_modified_file(self) -> None:
         ext = SandboxDiffExtractor()
         hook = SandboxDiffExtractorHook(ext)
