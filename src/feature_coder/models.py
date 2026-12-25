@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -40,12 +41,61 @@ class AgentRunResult:
     infrastructure_error: str = ""
     scope_drift: tuple[str, ...] = ()
     stop_reason: str = ""
+    min_input_tokens: int = 0
+    max_input_tokens: int = 0
+    mean_input_tokens: int = 0
+    total_tokens: int = 0
+    llm_calls: int = 0
+
+
+@dataclass
+class UsageAccumulator:
+    """Aggregate per-call input token stats across a ticket's agent runs."""
+
+    min_input_tokens: int = 0
+    max_input_tokens: int = 0
+    total_tokens: int = 0
+    llm_calls: int = 0
+    context_resets: int = 0
+    _mean_weighted_sum: int = 0
+
+    def add(self, run: AgentRunResult) -> None:
+        if run.llm_calls <= 0:
+            return
+        if self.llm_calls == 0 or run.min_input_tokens < self.min_input_tokens:
+            self.min_input_tokens = run.min_input_tokens
+        self.max_input_tokens = max(self.max_input_tokens, run.max_input_tokens)
+        self._mean_weighted_sum += run.mean_input_tokens * run.llm_calls
+        self.llm_calls += run.llm_calls
+        self.total_tokens += run.total_tokens
+
+    @property
+    def mean_input_tokens(self) -> int:
+        if self.llm_calls == 0:
+            return 0
+        return self._mean_weighted_sum // self.llm_calls
+
+    def fields(self) -> dict[str, Any]:
+        return {
+            "min_input_tokens": self.min_input_tokens,
+            "max_input_tokens": self.max_input_tokens,
+            "mean_input_tokens": self.mean_input_tokens,
+            "total_tokens": self.total_tokens,
+            "llm_calls": self.llm_calls,
+            "context_resets": self.context_resets,
+        }
 
 
 @dataclass(frozen=True)
 class PreparedBranch:
     name: str
     attempt: int
+
+
+def project_for_ticket(ticket: Ticket) -> str:
+    if ticket.checks is not None and "frontend" in ticket.checks:
+        return "frontend"
+    return "backend"
 
 
 @dataclass(frozen=True)
@@ -83,6 +133,12 @@ class TicketResult:
     cost_eur: float
     scope_drift: tuple[str, ...] = ()
     required_files_missing: tuple[str, ...] = ()
+    min_input_tokens: int = 0
+    max_input_tokens: int = 0
+    mean_input_tokens: int = 0
+    total_tokens: int = 0
+    llm_calls: int = 0
+    context_resets: int = 0
 
 
 @dataclass(frozen=True)
@@ -104,6 +160,12 @@ class SpecRunResult:
     tickets: list[TicketResult] = field(default_factory=list)
     total_cost_eur: float = 0.0
     total_scope_drift_count: int = 0
+    total_tokens: int = 0
+    min_input_tokens: int = 0
+    max_input_tokens: int = 0
+    mean_input_tokens: int = 0
+    total_llm_calls: int = 0
+    context_resets: int = 0
     calibration_standards_json: str = ""
     calibration_spec_review_json: str = ""
     calibration_danger_rating_json: str = ""

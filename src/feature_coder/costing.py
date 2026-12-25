@@ -63,6 +63,9 @@ class UsageSnapshot:
     llm_calls: int = 0
     missing_usage_calls: int = 0
     cost_eur: float = 0.0
+    min_input_tokens: int = 0
+    max_input_tokens: int = 0
+    mean_input_tokens: int = 0
 
     @classmethod
     def create(
@@ -76,7 +79,16 @@ class UsageSnapshot:
         reasoning_tokens: int = 0,
         llm_calls: int = 1,
         missing_usage_calls: int = 0,
+        per_call_input_tokens: tuple[int, ...] = (),
     ) -> UsageSnapshot:
+        if per_call_input_tokens:
+            min_input = min(per_call_input_tokens)
+            max_input = max(per_call_input_tokens)
+            mean_input = sum(per_call_input_tokens) // len(per_call_input_tokens)
+        else:
+            min_input = 0
+            max_input = 0
+            mean_input = 0
         return cls(
             model=model,
             input_tokens=input_tokens,
@@ -92,6 +104,9 @@ class UsageSnapshot:
                 cached_input_tokens=cached_input_tokens,
                 output_tokens=output_tokens,
             ),
+            min_input_tokens=min_input,
+            max_input_tokens=max_input,
+            mean_input_tokens=mean_input,
         )
 
     @property
@@ -121,6 +136,9 @@ class UsageSnapshot:
             "total_tokens": self.total_tokens,
             "llm_calls": self.llm_calls,
             "missing_usage_calls": self.missing_usage_calls,
+            "min_input_tokens": self.min_input_tokens,
+            "max_input_tokens": self.max_input_tokens,
+            "mean_input_tokens": self.mean_input_tokens,
         }
 
 

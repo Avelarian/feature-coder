@@ -6,6 +6,7 @@ from mistralai import agents
 from mistralai.agents import hook as agent_hook
 
 from feature_coder.agent_hooks import (
+    BudgetTracker,
     SessionTracker,
     SessionTrackerHook,
     ToolCallTracker,
@@ -199,6 +200,70 @@ class TestUsageMeterHook(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(logs.output), 1)
         self.assertIn("duration_ms=0.0", logs.output[0])
+
+
+class TestUsageMeterHookBudget(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_llm_call_skips_when_budget_exhausted(self) -> None:
+        tracker = BudgetTracker()
+        meter = UsageMeterHook(
+            model="mistral-large-4-0",
+            reporter=lambda _: None,
+            budget_eur=0.001,
+            budget_tracker=tracker,
+        )
+        # Spend more than the budget with one big call.
+        await meter.post_llm_call(CTX, invocation(usage(10_000, 5_000)))
+        self.assertFalse(tracker.exceeded)
+
+        decision = await meter.pre_llm_call(CTX, pre_invocation("turn-2"))
+        self.assertIsNotNone(decision)
+        assert decision is not None
+        self.assertEqual(decision.kind, "skip")
+        self.assertTrue(tracker.exceeded)
+        self.assertIn("BUDGET EXHAUSTED", tracker.reason)
+
+    async def test_pre_llm_call_continues_within_budget(self) -> None:
+        tracker = BudgetTracker()
+        meter = UsageMeterHook(
+            model="mistral-large-4-0",
+            reporter=lambda _: None,
+            budget_eur=100.0,
+            budget_tracker=tracker,
+        )
+        await meter.post_llm_call(CTX, invocation(usage(1_000, 500)))
+        decision = await meter.pre_llm_call(CTX, pre_invocation("turn-2"))
+        self.assertIsNone(decision)
+        self.assertFalse(tracker.exceeded)
+
+    async def test_no_budget_never_skips(self) -> None:
+        meter = UsageMeterHook(model="mistral-large-4-0", reporter=lambda _: None)
+        await meter.post_llm_call(CTX, invocation(usage(10_000_000, 5_000_000)))
+        decision = await meter.pre_llm_call(CTX, pre_invocation("turn-2"))
+        self.assertIsNone(decision)
+
+
+class TestUsageMeterHookStats(unittest.IsolatedAsyncioTestCase):
+    async def test_per_call_input_token_stats(self) -> None:
+        reporter = UsageReporter("mistral-large-4-0")
+        meter = UsageMeterHook(model="mistral-large-4-0", reporter=reporter.report)
+        await meter.post_llm_call(CTX, invocation(usage(1_000, 100), turn_id="t1"))
+        await meter.post_llm_call(CTX, invocation(usage(3_000, 100), turn_id="t2"))
+        await meter.post_llm_call(CTX, invocation(usage(2_000, 100), turn_id="t3"))
+
+        snapshot = reporter.snapshot()
+        self.assertEqual(snapshot.min_input_tokens, 1_000)
+        self.assertEqual(snapshot.max_input_tokens, 3_000)
+        self.assertEqual(snapshot.mean_input_tokens, 2_000)
+
+    async def test_stats_in_heartbeat_details(self) -> None:
+        reporter = UsageReporter("mistral-large-4-0")
+        meter = UsageMeterHook(model="mistral-large-4-0", reporter=reporter.report)
+        await meter.post_llm_call(CTX, invocation(usage(1_000, 100)))
+        await meter.post_llm_call(CTX, invocation(usage(3_000, 100), turn_id="t2"))
+        details = reporter.details()
+        self.assertEqual(details["min_input_tokens"], 1_000)
+        self.assertEqual(details["max_input_tokens"], 3_000)
+        self.assertEqual(details["mean_input_tokens"], 2_000)
 
 
 class TestSessionTrackerHook(unittest.IsolatedAsyncioTestCase):

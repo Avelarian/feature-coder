@@ -18,6 +18,8 @@ from .models import (
 )
 
 DEFAULT_CAP_EUR = 2.0
+DEFAULT_TICKET_CAP_EUR = 0.60
+RUN_CAP_OVERHEAD_FACTOR = 1.2
 CI_POLL_SECONDS = 60
 CI_TIMEOUT_SECONDS = 30 * 60
 MAX_CONSECUTIVE_INFRA_FAILURES = 5
@@ -176,6 +178,11 @@ def validate_ci_timeout_seconds(ci_timeout_seconds: int) -> None:
 
 def is_capped(spent_eur: float, cap_eur: float) -> bool:
     return spent_eur >= cap_eur
+
+
+def default_run_cap_eur(ticket_count: int, ticket_cap_eur: float) -> float:
+    """Default run cap: tickets x per-ticket cap + overhead for review calls."""
+    return ticket_count * ticket_cap_eur * RUN_CAP_OVERHEAD_FACTOR
 
 
 def next_action(checks_ok: bool, attempts_used: int) -> str:

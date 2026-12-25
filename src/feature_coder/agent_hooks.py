@@ -9,9 +9,21 @@ from mistralai import agents
 from mistralai.agents import hook as agent_hook
 from pydantic import BaseModel, PrivateAttr
 
-from .costing import UsageSnapshot, price_for_model
+from .costing import UsageSnapshot, price_for_model, price_usage
 
 logger = logging.getLogger(__name__)
+
+
+class BudgetTracker:
+    """Shared state between the budget hook and the activity caller."""
+
+    def __init__(self) -> None:
+        self.exceeded = False
+        self.reason = ""
+
+    def record_exceeded(self, reason: str) -> None:
+        self.exceeded = True
+        self.reason = reason
 
 
 def make_structured_output_hook(output_model: type[BaseModel]) -> agents.Hook:
@@ -43,6 +55,9 @@ class UsageMeterHook(agents.Hook):
     _reporter: Callable[[UsageSnapshot], None] = PrivateAttr()
     _clock: Callable[[], float] = PrivateAttr()
     _llm_starts: dict[str, float] = PrivateAttr(default_factory=dict)
+    _call_input_tokens: list[int] = PrivateAttr(default_factory=list)
+    _budget_eur: float | None = PrivateAttr(default=None)
+    _budget_tracker: BudgetTracker | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -50,20 +65,43 @@ class UsageMeterHook(agents.Hook):
         model: str,
         reporter: Callable[[UsageSnapshot], None],
         clock: Callable[[], float] = time.monotonic,
+        budget_eur: float | None = None,
+        budget_tracker: BudgetTracker | None = None,
         **data: Any,
     ) -> None:
         price_for_model(model)
         super().__init__(model=model, **data)
         self._reporter = reporter
         self._clock = clock
+        self._budget_eur = budget_eur
+        self._budget_tracker = budget_tracker
+
+    def _cost_so_far_eur(self) -> float:
+        return price_usage(
+            self.model,
+            input_tokens=self.input_tokens,
+            cached_input_tokens=self.cached_input_tokens,
+            output_tokens=self.output_tokens,
+        )
 
     async def pre_llm_call(
         self,
         ctx: agents.HookCallbackContext,
         invocation: agent_hook.PreLlmCall,
-    ) -> None:
+    ) -> agents.HookDecision | None:
         del ctx
+        if self._budget_eur is not None and self._budget_tracker is not None:
+            cost = self._cost_so_far_eur()
+            if cost >= self._budget_eur:
+                reason = (
+                    f"BUDGET EXHAUSTED: spent EUR {cost:.3f} of the EUR "
+                    f"{self._budget_eur:.3f} budget for this ticket. Stop working "
+                    "now; partial changes on disk will be collected."
+                )
+                self._budget_tracker.record_exceeded(reason)
+                return agents.skip(reason)
         self._llm_starts[invocation.turn_id] = self._clock()
+        return None
 
     async def post_llm_call(
         self,
@@ -83,6 +121,7 @@ class UsageMeterHook(agents.Hook):
             self.cache_write_tokens += usage.cache_write_tokens
             self.output_tokens += usage.output_tokens
             self.reasoning_tokens += usage.reasoning_tokens
+            self._call_input_tokens.append(usage.input_tokens)
         snapshot = UsageSnapshot.create(
             self.model,
             input_tokens=self.input_tokens,
@@ -92,6 +131,7 @@ class UsageMeterHook(agents.Hook):
             reasoning_tokens=self.reasoning_tokens,
             llm_calls=self.llm_calls,
             missing_usage_calls=self.missing_usage_calls,
+            per_call_input_tokens=tuple(self._call_input_tokens),
         )
         logger.info(
             "agent llm call model=%s input_tokens=%d output_tokens=%d "
