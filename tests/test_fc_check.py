@@ -20,6 +20,10 @@ class TestRenderFcCheckScript(unittest.TestCase):
         script = render_fc_check_script("backend", ("echo 'hi'",))
         self.assertIn("'\\''hi'\\''", script)
 
+    def test_script_cds_to_repo_root(self) -> None:
+        script = render_fc_check_script("backend", ("cargo fmt --check",))
+        self.assertIn("git rev-parse --show-toplevel", script)
+
     def test_script_is_valid_bash(self) -> None:
         script = render_fc_check_script("backend", ("cargo fmt --check",))
         with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:

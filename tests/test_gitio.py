@@ -656,6 +656,94 @@ class TestCoderPrompt(unittest.TestCase):
 
         self.assertNotIn("Done when:", prompt)
 
+    def test_prompt_includes_conventions_and_file_tree(self) -> None:
+        ticket = Ticket(id="T1", title="Domain", scope="backend/src/domain")
+
+        prompt = gitio._coder_prompt(
+            self.spec,
+            ticket,
+            "ticket/001-T1-a1",
+            1,
+            "",
+            conventions="- Modules register in mod.rs",
+            file_tree="backend/src/main.rs",
+        )
+
+        self.assertIn("Repo conventions (from AGENTS.md):", prompt)
+        self.assertIn("Modules register in mod.rs", prompt)
+        self.assertIn("Repo file map (tracked files):", prompt)
+        self.assertIn("backend/src/main.rs", prompt)
+
+    def test_prompt_omits_empty_conventions_and_tree(self) -> None:
+        ticket = Ticket(id="T1", title="Domain", scope="backend/src/domain")
+
+        prompt = gitio._coder_prompt(self.spec, ticket, "ticket/001-T1-a1", 1, "")
+
+        self.assertNotIn("Repo conventions", prompt)
+        self.assertNotIn("Repo file map", prompt)
+
+
+class TestReadTextOrEmpty(unittest.IsolatedAsyncioTestCase):
+    async def test_returns_content_when_present(self) -> None:
+        with patch(
+            "feature_coder.gitio.read_text",
+            new_callable=AsyncMock,
+            return_value="conventions",
+        ):
+            result = await gitio.read_text_or_empty("AGENTS.md", "main")
+        self.assertEqual(result, "conventions")
+
+    async def test_returns_empty_on_404(self) -> None:
+        from feature_coder.errors import GitHubHardError
+
+        with patch(
+            "feature_coder.gitio.read_text",
+            new_callable=AsyncMock,
+            side_effect=GitHubHardError("not found", status_code=404, body_excerpt="not found"),
+        ):
+            result = await gitio.read_text_or_empty("AGENTS.md", "main")
+        self.assertEqual(result, "")
+
+    async def test_reraises_other_errors(self) -> None:
+        from feature_coder.errors import GitHubHardError
+
+        with patch(
+            "feature_coder.gitio.read_text",
+            new_callable=AsyncMock,
+            side_effect=GitHubHardError("boom", status_code=500, body_excerpt="boom"),
+        ):
+            with self.assertRaises(GitHubHardError):
+                await gitio.read_text_or_empty("AGENTS.md", "main")
+
+
+class TestListRepoFiles(unittest.IsolatedAsyncioTestCase):
+    def _mock_rest(self, paths: list[str]) -> Any:
+        responses = [
+            MagicMock(json=lambda: {"object": {"sha": "head-sha"}}),
+            MagicMock(json=lambda: {"tree": {"sha": "tree-sha"}}),
+            MagicMock(
+                json=lambda: {
+                    "tree": [{"path": p, "type": "blob", "sha": "x"} for p in paths]
+                    + [{"path": "adir", "type": "tree", "sha": "y"}]
+                }
+            ),
+        ]
+        mock = AsyncMock(side_effect=responses)
+        return mock
+
+    async def test_lists_blob_paths_sorted(self) -> None:
+        with patch("feature_coder.gitio._rest", self._mock_rest(["b.rs", "a.rs"])):
+            result = await gitio.list_repo_files("main")
+        self.assertEqual(result, "a.rs\nb.rs")
+
+    async def test_truncates_with_marker(self) -> None:
+        paths = [f"file{i}.rs" for i in range(10)]
+        with patch("feature_coder.gitio._rest", self._mock_rest(paths)):
+            result = await gitio.list_repo_files("main", max_entries=3)
+        lines = result.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("7 more files", lines[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

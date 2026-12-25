@@ -224,6 +224,42 @@ async def read_text(path: str, branch: str = BASE_BRANCH) -> str:
     return str(data.get("content", ""))
 
 
+async def read_text_or_empty(path: str, branch: str = BASE_BRANCH) -> str:
+    """Read a repo file, returning "" when it does not exist on the branch."""
+    try:
+        return await read_text(path, branch)
+    except GitHubHardError as error:
+        if error.status_code == 404:
+            return ""
+        raise
+
+
+MAX_TREE_ENTRIES = 200
+
+
+async def list_repo_files(branch: str, max_entries: int = MAX_TREE_ENTRIES) -> str:
+    """List tracked files on a branch as a compact newline-separated map.
+
+    Uses the Git Trees API (recursive). Truncates to max_entries with a
+    marker so the result stays small enough for an agent prompt.
+    """
+    ref = await _rest("GET", f"/repos/{TARGET_REPO}/git/ref/heads/{branch}")
+    head_sha = _ref_sha(ref)
+    commit = await _rest("GET", f"/repos/{TARGET_REPO}/git/commits/{head_sha}")
+    tree_sha = _commit_tree_sha(commit)
+    tree = await _rest(
+        "GET",
+        f"/repos/{TARGET_REPO}/git/trees/{tree_sha}",
+        params={"recursive": "1"},
+    )
+    entries = _tree_entries(tree)
+    paths = sorted(path for path, entry in entries.items() if entry.get("type") == "blob")
+    if len(paths) > max_entries:
+        shown = paths[:max_entries]
+        return "\n".join(shown) + f"\n... {len(paths) - max_entries} more files"
+    return "\n".join(paths)
+
+
 async def write_text(path: str, content: str, branch: str, message: str) -> str:
     """Create/update a file and verify the branch head afterwards."""
     full = f"/repos/{TARGET_REPO}/contents/{path}"
@@ -806,8 +842,17 @@ async def run_agent_in_sandbox(
         budget_eur=budget_eur,
         budget_tracker=budget_tracker,
     )
+    conventions = await read_text_or_empty("AGENTS.md", branch)
+    file_tree = await list_repo_files(branch)
     prompt = _coder_prompt(
-        spec, ticket, branch, attempt, fix_report, fc_check=project if check_commands else None
+        spec,
+        ticket,
+        branch,
+        attempt,
+        fix_report,
+        fc_check=project if check_commands else None,
+        conventions=conventions,
+        file_tree=file_tree,
     )
 
     idempotency_key = f"feature-coder-agent/{spec.spec_id}/{ticket.id}/a{attempt}"
@@ -922,6 +967,8 @@ def _coder_prompt(
     attempt: int,
     fix_report: str,
     fc_check: str | None = None,
+    conventions: str = "",
+    file_tree: str = "",
 ) -> str:
     fix_section = (
         f"\n## Fix mode (attempt {attempt})\nA previous attempt failed slice checks. "
@@ -937,6 +984,14 @@ def _coder_prompt(
         if fc_check
         else ""
     )
+    conventions_section = (
+        f"\nRepo conventions (from AGENTS.md):\n{conventions.strip()}\n"
+        if conventions.strip()
+        else ""
+    )
+    file_tree_section = (
+        f"\nRepo file map (tracked files):\n{file_tree}\n" if file_tree.strip() else ""
+    )
     return f"""You are implementing one ticket of spec {spec.spec_id} in the fambank repo.
 
 Spec:
@@ -945,7 +1000,7 @@ Spec:
 Ticket {ticket.id}: {ticket.title}
 Scope (touch only these areas): {ticket.scope}
 {done_section}Branch: {branch} (already cloned at /workspace/fambank, checked out on {branch})
-
+{conventions_section}{file_tree_section}
 Rules:
 - TDD: write a failing test first, then make it pass, then refactor.
 - Never modify protected paths: {", ".join(PROTECTED_PATHS)}.
