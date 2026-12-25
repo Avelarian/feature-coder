@@ -53,6 +53,8 @@ async def call_runtime(
     idempotency_generation: int = 0,
     usage_reporter: UsageReporter | None = None,
     extractor: SandboxDiffExtractor | None = None,
+    conventions: str = "",
+    file_tree: str = "",
     **kwargs: Any,
 ) -> tuple[AgentRunResult, MagicMock]:
     ext = extractor or make_extractor()
@@ -68,6 +70,16 @@ async def call_runtime(
             new_callable=AsyncMock,
             return_value="terminated",
             create=True,
+        ),
+        patch(
+            "feature_coder.gitio.read_text_or_empty",
+            new_callable=AsyncMock,
+            return_value=conventions,
+        ),
+        patch(
+            "feature_coder.gitio.list_repo_files",
+            new_callable=AsyncMock,
+            return_value=file_tree,
         ),
     ):
         result = await gitio.run_agent_in_sandbox(
@@ -179,6 +191,32 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fc-check", setup)
         prompt = agent.run.await_args.args[0]
         self.assertNotIn("fc-check", prompt)
+
+    async def test_conventions_and_file_tree_in_prompt(self) -> None:
+        output = CoderOutput(report="implemented", questions="")
+        agent, _session = make_agent(output)
+
+        await call_runtime(
+            agent,
+            conventions="- Modules register in mod.rs\n- Migrations in backend/migrations/",
+            file_tree="backend/src/main.rs\nfrontend/src/app/app.ts",
+        )
+
+        prompt = agent.run.await_args.args[0]
+        self.assertIn("Repo conventions (from AGENTS.md):", prompt)
+        self.assertIn("Modules register in mod.rs", prompt)
+        self.assertIn("Repo file map (tracked files):", prompt)
+        self.assertIn("backend/src/main.rs", prompt)
+
+    async def test_no_conventions_section_when_empty(self) -> None:
+        output = CoderOutput(report="implemented", questions="")
+        agent, _session = make_agent(output)
+
+        await call_runtime(agent)
+
+        prompt = agent.run.await_args.args[0]
+        self.assertNotIn("Repo conventions", prompt)
+        self.assertNotIn("Repo file map", prompt)
 
     async def test_hook_usage_determines_result_cost(self) -> None:
         output = CoderOutput(report="implemented")

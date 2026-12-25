@@ -26,6 +26,8 @@ def render_fc_check_script(project: str, commands: tuple[str, ...]) -> str:
 # Usage: fc-check [project]
 # Prints a short summary; full output is saved to {FC_CHECK_LOG_DIR}/<project>.log
 set -u
+# Run from the repository root regardless of the caller's cwd.
+cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" || exit 1
 project="${{1:-{project}}}"
 log_dir="{FC_CHECK_LOG_DIR}"
 mkdir -p "$log_dir"
