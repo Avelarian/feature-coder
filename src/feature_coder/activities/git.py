@@ -29,9 +29,18 @@ async def load_repo_config_activity(branch: str) -> str:
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
 async def read_text_activity(path: str, branch: str) -> str:
+    """Read a repo file; returns "" when the file does not exist on the branch."""
     from .. import gitio
 
-    return await gitio.read_text(path, branch)
+    return await gitio.read_text_or_empty(path, branch)
+
+
+@heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))
+async def sync_branch_activity(branch: str, base_branch: str) -> str:
+    """Merge base_branch into branch on GitHub. Returns merged|up-to-date|conflict|missing."""
+    from .. import gitio
+
+    return await gitio.sync_branch(branch, base_branch)
 
 
 @heartbeat_activity(start_to_close_timeout=timedelta(minutes=5))

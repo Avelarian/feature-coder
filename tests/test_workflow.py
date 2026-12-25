@@ -134,6 +134,7 @@ class FakeBackend:
         agent_infra_plan: list[str] | None = None,
         stop_reason_plan: list[str] | None = None,
         repo_config_text: str = "",
+        sync_status: str = "up-to-date",
         token_error: Exception | None = None,
         prepared_branch: PreparedBranch | None = None,
         diverged: IntegrationDiverged | None = None,
@@ -152,6 +153,7 @@ class FakeBackend:
         self.stop_reason_plan = list(stop_reason_plan or [])
         self._stop_reason_idx = 0
         self.repo_config_text = repo_config_text
+        self.sync_status = sync_status
         self.token_error = token_error
         self.prepared_branch = prepared_branch
         self.diverged = diverged
@@ -318,12 +320,18 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         agent_report: str,
         stop_reason: str,
         spent_before_eur: float = 0.0,
+        branch: str = "",
     ) -> TicketSplitResult:
         backend.calls.append(f"split:{ticket.id}")
         return backend.split_result or TicketSplitResult(
             should_split=False,
             reason="no split configured in test",
         )
+
+    @act
+    async def sync_branch_activity(branch: str, base_branch: str) -> str:
+        backend.calls.append(f"sync_branch:{branch}:{base_branch}")
+        return backend.sync_status
 
     @act
     async def commit_sha(branch: str) -> str:
@@ -568,6 +576,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         create_issue_activity,
         review_tickets_activity,
         split_ticket_activity,
+        sync_branch_activity,
         approve_and_merge_activity,
         get_pr_head_branch_activity,
         get_pr_base_branch_activity,
@@ -672,6 +681,8 @@ class WorkflowTestCase(unittest.IsolatedAsyncioTestCase):
         result = await self._run_workflow(
             backend, "wf-happy", signal_after_start=lambda h: h.signal("tickets_approved")
         )
+        self.assertEqual(result.status, "completed")
+        self.assertIn("sync_branch:spec/001:main", backend.calls)
         self.assertEqual(result.status, "completed")
         self.assertEqual(len(result.tickets), 2)
         self.assertTrue(all(t.status == "green" and t.attempts == 1 for t in result.tickets))
@@ -1400,6 +1411,15 @@ checks:
         first_budget = backend.run_budgets[0]
         assert first_budget is not None
         self.assertAlmostEqual(first_budget, 0.6)
+
+    async def test_sync_conflict_still_completes(self) -> None:
+        """A conflicting spec branch must not abort the run; it logs and continues."""
+        backend = FakeBackend(sync_status="conflict")
+        result = await self._run_workflow(
+            backend, "wf-sync-conflict", signal_after_start=lambda h: h.signal("tickets_approved")
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertIn("sync_branch:spec/001:main", backend.calls)
 
     async def test_resume_skips_integrated_tickets(self) -> None:
         backend = FakeBackend(integrated={"T1", "T2", "T3"}, tickets_md=TICKETS_MD_7)
