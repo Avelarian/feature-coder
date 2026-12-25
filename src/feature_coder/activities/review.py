@@ -146,6 +146,7 @@ async def split_ticket_activity(
     agent_report: str,
     stop_reason: str,
     spent_before_eur: float = 0.0,
+    branch: str = "",
 ) -> TicketSplitResult:
     from .. import gitio
     from ..costing import UsageReporter
@@ -163,12 +164,16 @@ async def split_ticket_activity(
         spent_before_eur=spent_before_eur,
         on_report=publish,
     )
+    conventions = ""
+    if branch:
+        conventions = await gitio.read_text_or_empty("AGENTS.md", branch)
     return await gitio.run_split(
         spec,
         ticket,
         agent_report,
         stop_reason,
         usage_reporter=reporter,
+        conventions=conventions,
     )
 
 

@@ -38,6 +38,7 @@ from ..activities import (
     review_tickets_activity,
     run_ticket,
     split_ticket_activity,
+    sync_branch_activity,
     ticket_integrated,
     verify_static,
     write_file_changes_activity,
@@ -169,6 +170,14 @@ class FeatureCoderWorkflow:
         spec = await self._call(load_spec, spec_id)
         spec_branch = f"spec/{spec_id}"
         await self._call(ensure_branch_activity, BASE_BRANCH, spec_branch)
+        sync_status = await self._call(sync_branch_activity, spec_branch, BASE_BRANCH)
+        if sync_status == "conflict":
+            logger.warning(
+                "spec branch %s has conflicts with %s; leaving as-is "
+                "(the final PR may need manual resolution)",
+                spec_branch,
+                BASE_BRANCH,
+            )
 
         repo_config_text = await self._call(load_repo_config_activity, spec_branch)
         if repo_config_text.strip():
@@ -750,6 +759,7 @@ class FeatureCoderWorkflow:
                     run.report,
                     run.stop_reason or "report_signal",
                     spent_so_far + cost_state["eur"],
+                    spec_branch,
                 )
                 cost_state["eur"] += split_result.cost_eur
                 if split_result.should_split and split_result.sub_tickets:

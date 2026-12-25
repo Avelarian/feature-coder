@@ -234,6 +234,34 @@ async def read_text_or_empty(path: str, branch: str = BASE_BRANCH) -> str:
         raise
 
 
+async def sync_branch(base: str, head: str) -> str:
+    """Merge head into base via the GitHub merges API.
+
+    Returns 'merged', 'up-to-date', 'conflict', or 'missing' (base absent).
+    Used to keep long-lived spec branches in sync with the default branch so
+    the final spec PR does not conflict.
+    """
+    try:
+        response = await _rest(
+            "POST",
+            f"/repos/{TARGET_REPO}/merges",
+            json={
+                "base": base,
+                "head": head,
+                "commit_message": f"chore: sync {base} with {head}",
+            },
+        )
+    except GitHubHardError as error:
+        if error.status_code == 409:
+            return "conflict"
+        if error.status_code == 404:
+            return "missing"
+        raise
+    if response.status_code == 204:
+        return "up-to-date"
+    return "merged"
+
+
 MAX_TREE_ENTRIES = 200
 
 
@@ -1112,8 +1140,16 @@ def build_split_prompt(
     ticket_checks: str,
     agent_report: str,
     stop_reason: str,
+    conventions: str = "",
 ) -> str:
     zone_section = f"Zone: {ticket_zone}\n" if ticket_zone else ""
+    conventions_section = (
+        f"Repo conventions (from AGENTS.md) — sub-ticket file names and test\n"
+        f"conventions MUST follow these (e.g. Angular uses .ts/.html/.spec.ts,\n"
+        f"not .tsx):\n{conventions.strip()}\n\n"
+        if conventions.strip()
+        else ""
+    )
     return f"""A coding agent was implementing a ticket but could not finish it.
 Stop reason: {stop_reason}
 
@@ -1125,7 +1161,7 @@ Scope: {ticket_scope}
 {zone_section}Checks: {ticket_checks}
 Done when: {ticket_done_when}
 
-Agent's partial report:
+{conventions_section}Agent's partial report:
 {agent_report}
 
 Decide whether this ticket should be split into smaller sub-tickets.
@@ -1156,6 +1192,7 @@ async def run_split(
     stop_reason: str,
     *,
     usage_reporter: UsageReporter | None = None,
+    conventions: str = "",
 ) -> TicketSplitResult:
     """Ask an LLM whether to split a ticket into sub-tickets. Single call, no sandbox."""
     from mistralai import agents
@@ -1180,6 +1217,7 @@ async def run_split(
         ticket_checks=",".join(ticket.checks) if ticket.checks else "backend",
         agent_report=agent_report,
         stop_reason=stop_reason,
+        conventions=conventions,
     )
 
     nonce = _idempotency_nonce()

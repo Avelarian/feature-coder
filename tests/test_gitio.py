@@ -745,5 +745,82 @@ class TestListRepoFiles(unittest.IsolatedAsyncioTestCase):
         self.assertIn("7 more files", lines[-1])
 
 
+class TestSyncBranch(unittest.IsolatedAsyncioTestCase):
+    async def test_merged_on_201(self) -> None:
+        response = MagicMock(status_code=201)
+        with patch("feature_coder.gitio._rest", new_callable=AsyncMock, return_value=response):
+            result = await gitio.sync_branch("spec/001", "main")
+        self.assertEqual(result, "merged")
+
+    async def test_up_to_date_on_204(self) -> None:
+        response = MagicMock(status_code=204)
+        with patch("feature_coder.gitio._rest", new_callable=AsyncMock, return_value=response):
+            result = await gitio.sync_branch("spec/001", "main")
+        self.assertEqual(result, "up-to-date")
+
+    async def test_conflict_on_409(self) -> None:
+        from feature_coder.errors import GitHubHardError
+
+        with patch(
+            "feature_coder.gitio._rest",
+            new_callable=AsyncMock,
+            side_effect=GitHubHardError("conflict", status_code=409, body_excerpt="conflict"),
+        ):
+            result = await gitio.sync_branch("spec/001", "main")
+        self.assertEqual(result, "conflict")
+
+    async def test_missing_on_404(self) -> None:
+        from feature_coder.errors import GitHubHardError
+
+        with patch(
+            "feature_coder.gitio._rest",
+            new_callable=AsyncMock,
+            side_effect=GitHubHardError("missing", status_code=404, body_excerpt="missing"),
+        ):
+            result = await gitio.sync_branch("spec/001", "main")
+        self.assertEqual(result, "missing")
+
+    async def test_reraises_other_errors(self) -> None:
+        with patch(
+            "feature_coder.gitio._rest",
+            new_callable=AsyncMock,
+            side_effect=GitHubInfraError("infra: boom", status_code=500, body_excerpt="boom"),
+        ):
+            with self.assertRaises(GitHubInfraError):
+                await gitio.sync_branch("spec/001", "main")
+
+
+class TestSplitPromptConventions(unittest.TestCase):
+    def test_conventions_section_included(self) -> None:
+        prompt = gitio.build_split_prompt(
+            spec_body="spec",
+            ticket_id="T5",
+            ticket_title="Frontend page",
+            ticket_scope="frontend/src/**",
+            ticket_zone="frontend-feature",
+            ticket_done_when="done",
+            ticket_checks="frontend",
+            agent_report="partial",
+            stop_reason="iteration_limit",
+            conventions="- Angular uses .ts/.html/.spec.ts, not .tsx",
+        )
+        self.assertIn("Repo conventions (from AGENTS.md)", prompt)
+        self.assertIn("Angular uses .ts/.html/.spec.ts", prompt)
+
+    def test_conventions_section_omitted_when_empty(self) -> None:
+        prompt = gitio.build_split_prompt(
+            spec_body="spec",
+            ticket_id="T5",
+            ticket_title="Frontend page",
+            ticket_scope="frontend/src/**",
+            ticket_zone="frontend-feature",
+            ticket_done_when="done",
+            ticket_checks="frontend",
+            agent_report="partial",
+            stop_reason="iteration_limit",
+        )
+        self.assertNotIn("Repo conventions", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()
