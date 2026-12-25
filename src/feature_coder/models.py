@@ -39,6 +39,7 @@ class AgentRunResult:
     cost_eur: float
     infrastructure_error: str = ""
     scope_drift: tuple[str, ...] = ()
+    stop_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,23 @@ class ApproverResult:
 class TicketReviewResult:
     approved: bool
     feedback: str
+    cost_eur: float = 0.0
+
+
+@dataclass(frozen=True)
+class SubTicket:
+    suffix: str
+    title: str
+    scope: str
+    done_when: str
+    requires_new_file: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TicketSplitResult:
+    should_split: bool
+    reason: str
+    sub_tickets: tuple[SubTicket, ...] = ()
     cost_eur: float = 0.0
 
 

@@ -35,6 +35,7 @@ from feature_coder.models import (
     SpecRunResult,
     Ticket,
     TicketReviewResult,
+    TicketSplitResult,
     VerifyResult,
 )
 from feature_coder.pr_body import render_pr_body
@@ -139,6 +140,7 @@ class FakeBackend:
         approver_approved: bool = True,
         review_error_findings: bool = False,
         tickets_approved_by_ai: bool = True,
+        split_result: TicketSplitResult | None = None,
     ):
         self.checks_plan = list(checks_plan or [True])
         self.check_plan = list(check_plan or ["green"])
@@ -157,6 +159,7 @@ class FakeBackend:
         self.approver_approved = approver_approved
         self.review_error_findings = review_error_findings
         self.tickets_approved_by_ai = tickets_approved_by_ai
+        self.split_result = split_result
         self.prs: dict[str, str] = {}
         self.pr_bodies: dict[str, str] = {}
         self.calls: list[str] = []
@@ -283,6 +286,20 @@ def make_activities(backend: FakeBackend) -> list[Any]:
     @act
     async def load_repo_config_activity(branch: str) -> str:
         return ""
+
+    @act
+    async def split_ticket_activity(
+        spec: Spec,
+        ticket: Ticket,
+        agent_report: str,
+        stop_reason: str,
+        spent_before_eur: float = 0.0,
+    ) -> TicketSplitResult:
+        backend.calls.append(f"split:{ticket.id}")
+        return backend.split_result or TicketSplitResult(
+            should_split=False,
+            reason="no split configured in test",
+        )
 
     @act
     async def commit_sha(branch: str) -> str:
@@ -526,6 +543,7 @@ def make_activities(backend: FakeBackend) -> list[Any]:
         post_pr_comment_activity,
         create_issue_activity,
         review_tickets_activity,
+        split_ticket_activity,
         approve_and_merge_activity,
         get_pr_head_branch_activity,
         get_pr_base_branch_activity,

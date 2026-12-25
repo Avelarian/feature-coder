@@ -12,6 +12,7 @@ from .models import (
     DangerRating,
     DiffFileInfo,
     ReviewAxisResult,
+    SubTicket,
     Ticket,
     VerifyResult,
 )
@@ -217,6 +218,95 @@ def ready_ticket(tickets: list[Ticket], done: set[str]) -> Ticket | None:
 
 def remaining(tickets: list[Ticket], done: set[str]) -> list[Ticket]:
     return [t for t in tickets if t.id not in done]
+
+
+MAX_SPLIT_SUBTICKETS = 3
+
+
+def apply_split(
+    tickets: list[Ticket],
+    ticket_id: str,
+    sub_tickets: Sequence[SubTicket],
+    already_split: set[str],
+) -> tuple[list[Ticket], str]:
+    """Replace a ticket with sub-tickets in the dependency graph.
+
+    Returns (new_tickets, error_message). On error, new_tickets is unchanged.
+
+    Rules:
+    - Max 1 split per original ticket (tracked in already_split)
+    - Max MAX_SPLIT_SUBTICKETS sub-tickets
+    - Sub-ticket IDs: {ticket_id}{suffix} (e.g. T4 -> T4a, T4b)
+    - First sub-ticket inherits the original's blocked_by
+    - Each subsequent sub-ticket blocked_by the previous one
+    - Dependents of the original are rewired to the last sub-ticket
+    - Sub-tickets inherit zone, checks from the original
+    """
+    if ticket_id in already_split:
+        return tickets, f"ticket {ticket_id} was already split"
+    if not sub_tickets:
+        return tickets, "no sub-tickets provided"
+    if len(sub_tickets) > MAX_SPLIT_SUBTICKETS:
+        return tickets, f"too many sub-tickets: {len(sub_tickets)} > {MAX_SPLIT_SUBTICKETS}"
+
+    original = next((t for t in tickets if t.id == ticket_id), None)
+    if original is None:
+        return tickets, f"ticket {ticket_id} not found"
+
+    suffixes = [st.suffix for st in sub_tickets]
+    if len(set(suffixes)) != len(suffixes):
+        return tickets, f"duplicate suffixes: {suffixes}"
+    for s in suffixes:
+        if not s or not s.isalpha() or not s.islower() or len(s) != 1:
+            return tickets, f"invalid suffix: {s!r} (must be single lowercase letter)"
+
+    new_ids = [f"{ticket_id}{st.suffix}" for st in sub_tickets]
+    existing_ids = {t.id for t in tickets}
+    conflict = existing_ids & set(new_ids)
+    if conflict:
+        return tickets, f"sub-ticket IDs already exist: {sorted(conflict)}"
+
+    last_id = new_ids[-1]
+    result: list[Ticket] = []
+    for t in tickets:
+        if t.id == ticket_id:
+            for i, st in enumerate(sub_tickets):
+                sub_id = new_ids[i]
+                if i == 0:
+                    sub_blocked_by = original.blocked_by
+                else:
+                    sub_blocked_by = (new_ids[i - 1],)
+                result.append(
+                    Ticket(
+                        id=sub_id,
+                        title=f"{original.title} ({st.title})",
+                        scope=st.scope or original.scope,
+                        blocked_by=sub_blocked_by,
+                        checks=original.checks,
+                        done_when=st.done_when,
+                        zone=original.zone,
+                        requires_new_file=st.requires_new_file,
+                    )
+                )
+        else:
+            rewired = tuple(last_id if dep == ticket_id else dep for dep in t.blocked_by)
+            if rewired != t.blocked_by:
+                result.append(
+                    Ticket(
+                        id=t.id,
+                        title=t.title,
+                        scope=t.scope,
+                        blocked_by=rewired,
+                        checks=t.checks,
+                        done_when=t.done_when,
+                        zone=t.zone,
+                        requires_new_file=t.requires_new_file,
+                    )
+                )
+            else:
+                result.append(t)
+
+    return result, ""
 
 
 def danger_rating(

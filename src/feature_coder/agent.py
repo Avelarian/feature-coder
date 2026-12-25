@@ -22,7 +22,7 @@ from .sandbox_diff import SandboxDiffExtractor, SandboxDiffExtractorHook
 from .zone_guardrail import ZoneGuardrail
 
 CODER_MODEL = os.environ.get("CODER_MODEL", "mistral-large-4-0")
-CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "60"))
+CODER_MAX_TURNS = int(os.environ.get("CODER_MAX_TURNS", "100"))
 DEFAULT_BACKEND_SANDBOX_IMAGE = "docker.io/library/rust:1-bookworm"
 DEFAULT_FRONTEND_SANDBOX_IMAGE = "docker.io/library/node:22-bookworm"
 SANDBOX_SETUP_TIMEOUT_SECONDS = 600

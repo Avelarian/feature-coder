@@ -36,6 +36,7 @@ from ..activities import (
     review_axis,
     review_tickets_activity,
     run_ticket,
+    split_ticket_activity,
     ticket_integrated,
     verify_static,
     write_file_changes_activity,
@@ -58,12 +59,34 @@ from ..models import (
     SpecRunResult,
     Ticket,
     TicketResult,
+    TicketSplitResult,
     VerifyResult,
 )
 from ..repo_config import RepoConfig, default_repo_config, parse_repo_config
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
+
+_TOO_LARGE_SIGNALS = (
+    "too much work",
+    "too large",
+    "too big",
+    "remaining work",
+    "much remains",
+    "still need to",
+    "haven't finished",
+    "not finished",
+    "could not complete",
+    "ran out of",
+    "iteration limit",
+    "turn budget",
+)
+
+
+def _report_signals_too_large(report: str) -> bool:
+    """Heuristic: does the agent report indicate the ticket is too large?"""
+    lower = report.lower()
+    return any(signal in lower for signal in _TOO_LARGE_SIGNALS)
 
 
 class TicketOutcome(TypedDict):
@@ -93,6 +116,8 @@ class FeatureCoderWorkflow:
         self._infra_notes: list[str] = []
         self._human_triggers: list[str] = []
         self._repo_config: RepoConfig = default_repo_config()
+        self._split_tickets: set[str] = set()
+        self._pending_split: tuple[str, TicketSplitResult] | None = None
 
     @workflows.workflow.signal(name="tickets_approved")
     async def on_tickets_approved(self) -> None:
@@ -190,6 +215,47 @@ class FeatureCoderWorkflow:
                 spec, ticket, spec_branch, cap_eur, spent
             )
             spent += outcome["cost"]
+            if outcome["status"] == "split" and self._pending_split is not None:
+                original_id, split_result = self._pending_split
+                self._pending_split = None
+                new_tickets, split_error = decisions.apply_split(
+                    tickets,
+                    original_id,
+                    split_result.sub_tickets,
+                    self._split_tickets - {original_id},
+                )
+                if split_error:
+                    result.status = "blocked"
+                    result.tickets.append(
+                        TicketResult(
+                            ticket_id=original_id,
+                            status="blocked",
+                            attempts=1,
+                            commit_sha="",
+                            report=f"Split failed: {split_error}",
+                            cost_eur=outcome["cost"],
+                        )
+                    )
+                    break
+                tickets = new_tickets
+                decisions.validate_no_cycles(tickets)
+                # Persist the split tickets to the spec branch for crash recovery
+                updated_md = parsing.render_tickets_md(spec.spec_id, tickets)
+                await self._call(
+                    write_spec_file,
+                    spec.spec_id,
+                    spec_branch,
+                    "tickets.md",
+                    updated_md,
+                )
+                result.tickets.append(outcome["ticket_result"])
+                logger.info(
+                    "ticket %s split into %d sub-tickets: %s",
+                    original_id,
+                    len(split_result.sub_tickets),
+                    split_result.reason,
+                )
+                continue
             result.tickets.append(outcome["ticket_result"])
             if outcome["status"] != "green":
                 result.status = outcome["status"]
@@ -591,6 +657,48 @@ class FeatureCoderWorkflow:
                 )
             attempts = attempt
             cost_state["eur"] += run.cost_eur
+
+            # Auto-split: detect when a ticket is too large for one session
+            split_trigger = run.stop_reason == "iteration_limit" or _report_signals_too_large(
+                run.report
+            )
+            if split_trigger and ticket.id not in self._split_tickets and attempt == 1:
+                split_result = await self._call(
+                    split_ticket_activity,
+                    spec,
+                    ticket,
+                    run.report,
+                    run.stop_reason or "report_signal",
+                    spent_so_far + cost_state["eur"],
+                )
+                cost_state["eur"] += split_result.cost_eur
+                if split_result.should_split and split_result.sub_tickets:
+                    self._split_tickets.add(ticket.id)
+                    self._pending_split = (ticket.id, split_result)
+                    self._ticket_deadline = None
+                    return TicketOutcome(
+                        status="split",
+                        cost=cost_state["eur"],
+                        ticket_result=TicketResult(
+                            ticket_id=ticket.id,
+                            status="split",
+                            attempts=attempts,
+                            commit_sha="",
+                            report=(
+                                f"Ticket split into {len(split_result.sub_tickets)} sub-tickets: "
+                                f"{split_result.reason}"
+                            ),
+                            cost_eur=cost_state["eur"],
+                            scope_drift=scope_drift,
+                        ),
+                    )
+                # Split declined — continue with normal flow (fix mode on next attempt)
+                if attempt < decisions.MAX_ATTEMPTS:
+                    fix_report = (
+                        f"Ticket too large for one session. Split was declined: "
+                        f"{split_result.reason}\n\nPrevious report:\n{run.report}"
+                    )
+                    continue
 
             # Check requires_new_file deterministically before writing
             missing_required = check_required_files(list(run.changes), ticket.requires_new_file)
