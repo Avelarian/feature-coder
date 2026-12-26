@@ -86,7 +86,7 @@ class TestDiffPolicy(unittest.TestCase):
                 content='{" greeting": "Bonjour \u00e0 tous"}',
             ),
         ]
-        result = check_diff_policy(changes, allow_non_ascii_paths=("frontend/src/i18n/",))
+        result = check_diff_policy(changes, non_ascii_allow_patterns=("frontend/src/i18n/**",))
         self.assertTrue(result.ok)
 
     def test_non_ascii_blocked_without_allowlist(self) -> None:
@@ -94,6 +94,103 @@ class TestDiffPolicy(unittest.TestCase):
             FileChange(
                 path="frontend/src/i18n/fr.json",
                 content='{"greeting": "Bonjour \u00e0 tous"}',
+            ),
+        ]
+        result = check_diff_policy(changes)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.violations[0].check, "non_ascii")
+
+    def test_french_ui_text_in_allowlisted_template_passes(self) -> None:
+        changes = [
+            FileChange(
+                path="frontend/src/app/categories/categories.html",
+                content="<p>Solde actuel : 42 \u20ac</p>\n<h2>Cat\u00e9gories</h2>",
+            ),
+        ]
+        result = check_diff_policy(changes, non_ascii_allow_patterns=("frontend/src/**/*.html",))
+        self.assertTrue(result.ok)
+
+    def test_french_ui_string_literal_in_code_passes(self) -> None:
+        changes = [
+            FileChange(
+                path="frontend/src/app/metrics/metrics.ts",
+                content="label = 'Solde actuel : 42 \u20ac';\ntitle = \"Cat\u00e9gories\";",
+            ),
+        ]
+        result = check_diff_policy(changes)
+        self.assertTrue(result.ok)
+
+    def test_french_string_literal_in_rust_passes(self) -> None:
+        changes = [
+            FileChange(
+                path="backend/src/domain/metrics.rs",
+                content='let label = "Solde \u20ac du mois";',
+            ),
+        ]
+        result = check_diff_policy(changes)
+        self.assertTrue(result.ok)
+
+    def test_non_ascii_identifier_blocked(self) -> None:
+        changes = [
+            FileChange(
+                path="frontend/src/app/metrics/metrics.ts",
+                content="let caf\u00e9 = 42;",
+            ),
+        ]
+        result = check_diff_policy(changes)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.violations[0].check, "non_ascii")
+
+    def test_zero_width_space_blocked_in_code(self) -> None:
+        changes = [
+            FileChange(
+                path="frontend/src/app/metrics/metrics.ts",
+                content="const x = 1;\u200b",
+            ),
+        ]
+        result = check_diff_policy(changes)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.violations[0].check, "invisible_character")
+
+    def test_zero_width_space_blocked_in_allowlisted_file(self) -> None:
+        changes = [
+            FileChange(
+                path="frontend/src/app/categories/categories.html",
+                content="<p>Solde\u200b : 42 \u20ac</p>",
+            ),
+        ]
+        result = check_diff_policy(changes, non_ascii_allow_patterns=("frontend/src/**/*.html",))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.violations[0].check, "invisible_character")
+
+    def test_homoglyph_identifier_blocked(self) -> None:
+        # Cyrillic 'а' (U+0430) looks identical to Latin 'a'
+        changes = [
+            FileChange(
+                path="frontend/src/app/metrics/metrics.ts",
+                content="let c\u0430fe = 42;",
+            ),
+        ]
+        result = check_diff_policy(changes)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.violations[0].check, "confusable_character")
+
+    def test_homoglyph_in_string_literal_blocked(self) -> None:
+        changes = [
+            FileChange(
+                path="frontend/src/app/metrics/metrics.ts",
+                content="label = 'C\u0430f\u00e9';",
+            ),
+        ]
+        result = check_diff_policy(changes)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.violations[0].check, "confusable_character")
+
+    def test_non_ascii_in_comment_blocked(self) -> None:
+        changes = [
+            FileChange(
+                path="frontend/src/app/metrics/metrics.ts",
+                content="// Solde \u20ac du mois",
             ),
         ]
         result = check_diff_policy(changes)

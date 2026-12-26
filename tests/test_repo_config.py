@@ -50,7 +50,24 @@ zones:
         config = parse_repo_config("")
         self.assertEqual(config.deny, ())
         self.assertEqual(config.human_trigger, ())
+        self.assertEqual(config.non_ascii_allow, ())
         self.assertEqual(config.zones, {})
+
+    def test_parse_non_ascii_allow(self) -> None:
+        text = """\
+non_ascii_allow:
+  - "frontend/src/**/*.html"
+  - "frontend/src/i18n/**"
+
+deny:
+  - AGENTS.md
+"""
+        config = parse_repo_config(text)
+        self.assertEqual(
+            config.non_ascii_allow,
+            ("frontend/src/**/*.html", "frontend/src/i18n/**"),
+        )
+        self.assertEqual(config.deny, ("AGENTS.md",))
 
     def test_parse_comments_and_blank_lines(self) -> None:
         text = """\

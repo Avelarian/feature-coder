@@ -6,6 +6,8 @@ Format supported (sufficient for repo config):
     - pattern
   human_trigger:
     - pattern
+  non_ascii_allow:
+    - glob pattern (UI templates, i18n files where non-ASCII text is allowed)
   zones:
     zone-name:
       - pattern
@@ -32,6 +34,7 @@ class RepoConfig:
 
     deny: tuple[str, ...] = ()
     human_trigger: tuple[str, ...] = ()
+    non_ascii_allow: tuple[str, ...] = ()
     zones: dict[str, tuple[str, ...]] = field(default_factory=dict)
     setup: dict[str, tuple[str, ...]] = field(default_factory=dict)
     checks: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -125,6 +128,7 @@ def parse_repo_config(text: str) -> RepoConfig:
     """Parse .feature-coder.yml content into a RepoConfig."""
     deny: list[str] = []
     human_trigger: list[str] = []
+    non_ascii_allow: list[str] = []
     nested: dict[str, dict[str, list[str]]] = {
         "zones": {},
         "setup": {},
@@ -146,7 +150,7 @@ def parse_repo_config(text: str) -> RepoConfig:
             current_nested_key = None
             if stripped.endswith(":"):
                 key = stripped[:-1].strip()
-                if key in ("deny", "human_trigger"):
+                if key in ("deny", "human_trigger", "non_ascii_allow"):
                     current_top_key = key
                 elif key in nested:
                     current_top_key = key
@@ -159,14 +163,16 @@ def parse_repo_config(text: str) -> RepoConfig:
         if current_top_key is None:
             continue
 
-        if current_top_key in ("deny", "human_trigger"):
+        if current_top_key in ("deny", "human_trigger", "non_ascii_allow"):
             if stripped.startswith("- "):
                 value = _unquote(stripped[2:].strip())
                 if value:
                     if current_top_key == "deny":
                         deny.append(value)
-                    else:
+                    elif current_top_key == "human_trigger":
                         human_trigger.append(value)
+                    else:
+                        non_ascii_allow.append(value)
             continue
 
         section = nested[current_top_key]
@@ -183,6 +189,7 @@ def parse_repo_config(text: str) -> RepoConfig:
     return RepoConfig(
         deny=tuple(deny),
         human_trigger=tuple(human_trigger),
+        non_ascii_allow=tuple(non_ascii_allow),
         zones={name: tuple(patterns) for name, patterns in nested["zones"].items()},
         setup={name: tuple(commands) for name, commands in nested["setup"].items()},
         checks={name: tuple(commands) for name, commands in nested["checks"].items()},
