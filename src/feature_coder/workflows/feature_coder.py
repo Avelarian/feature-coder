@@ -829,7 +829,10 @@ class FeatureCoderWorkflow:
             )
 
             # Deterministic diff policy checks (blocking, like a linter)
-            policy = check_diff_policy(list(run.changes))
+            policy = check_diff_policy(
+                list(run.changes),
+                non_ascii_allow_patterns=self._repo_config.non_ascii_allow,
+            )
             if not policy.ok:
                 violation_lines = "\n".join(
                     f"  - [{v.check}] {v.path}: {v.message}" for v in policy.violations

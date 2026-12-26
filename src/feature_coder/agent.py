@@ -69,8 +69,6 @@ Be economical with tool calls; every result stays in your context:
   build/test commands; it prints a short summary and saves full logs to a file.
 - Do not re-read files you already read this session.
 - Do not paste file contents into your answers.
-- Use pure ASCII in all file content: no em dashes, no ellipsis character,
-  no currency symbols (write "..." and "EUR", not the typographic forms).
 """
 
 FIX_MODE_INSTRUCTIONS = """
